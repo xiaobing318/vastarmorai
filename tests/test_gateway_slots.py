@@ -11,12 +11,107 @@ from starlette.requests import Request
 from tests.fixtures.gateway import MODEL, MCP_URLS, _request, _root_config, clients
 from vastarmorai_service_manager import gateway
 from vastarmorai_service_manager.gateway_priority import InferenceHandoff
+from vastarmorai_service_manager.materials_sync.slot_leases import WaveLease
 from vastarmorai_service_manager.session_live_ipc import ACTIVITY_PATH, LEASE_HEADER, LIVE_KEY_HEADER, WAVE_HEADER
 
 
 CHAT = {"model": "Test", "messages": [{"role": "user", "content": "hello"}]}
 POOL = dict(model=sha256(b"Test").hexdigest(), worker=[9999, 123, 456.0], total=8, free=list(range(8)))
 GRANT = dict(POOL, width=6)
+
+
+def test_final_grant_is_consumed_once_and_never_passes_a_waiter_or_a_sealed_wave():
+    gate = InferenceHandoff()
+    gate.lease(10, GRANT)
+    assert gate.lease(10, {"authorize": 7})["authorizedNs"] > 0
+    assert not gate.lease(10, {"authorize": 7})["authorizedNs"]
+    assert not gate.lease(10, {"authorize": 0})["authorizedNs"]
+    with pytest.raises(ValueError):
+        gate.lease(10, {"authorize": True})
+    request = Request({"type": "http", "method": "POST", "path": MODEL, "headers": []})
+    gate.slots.enter(request)
+    assert not gate.lease(10, {"authorize": 6})["authorizedNs"]
+    assert gate.slots.chat(request, POOL["model"]) == 0
+    assert gate.lease(10, {"authorize": 6})["authorizedNs"] > 0
+    gate.lease(10, {"release": [7]})
+    assert not gate.lease(10, {"authorize": 7})["authorizedNs"]
+    ticket = time.monotonic_ns()
+    assert gate.lease(0, dict(POOL, total=7, free=[], verify=ticket))["verifySlot"] == -1
+    assert not gate.lease(10, {"authorize": 5})["authorizedNs"]
+    gate.lease(0, {"verify": -ticket})
+    gate.slots.submitted(request)
+    request.state.mainAccepted = True
+    gate.slots.leave(request, confirmed=False)
+    assert not gate.lease(10, {"authorize": 5})["authorizedNs"]
+    for _ in range(2):
+        gate.lease(0, {"retired": _retirement(worker=[9999, 456, 789.])})
+    assert not gate.slots.snapshot()["mainPending"]
+    assert not gate.lease(10, {"authorize": 5})["authorizedNs"]
+    gate.observe(-10)
+    assert not gate.lease(10, {"authorize": 5})
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_authorization_honors_gateway_deadline_even_after_another_heartbeat(expired):
+    handoff = InferenceHandoff()
+    handoff.LEASE = .75
+    deadline = 0
+
+    class Peer:
+        async def business_activity(self, *, wave, lease=None):
+            nonlocal deadline
+            if not lease:
+                handoff.observe(wave)
+                return
+            reply = handoff.lease(wave, lease)
+            if "authorize" in lease:
+                if expired:
+                    reply["leaseUntilNs"] = time.monotonic_ns()
+                deadline = reply["leaseUntilNs"]
+                handoff.observe(wave)
+            return dict(handoff.slots.snapshot(), routeGeneration=3, **reply)
+
+    grant = WaveLease()
+    assert await grant.reserve(Peer(), 3, 17, "Test", POOL["worker"], 8, POOL["free"], 1) == [7]
+    result = await grant.authorize(3, 17, 7)
+    if expired:
+        assert result is None
+    else:
+        at, until = result
+        assert until == deadline and 0 < until - at <= handoff.LEASE * 1e9
+    assert not await grant.authorize(3, 17, 7)
+    await grant.release(17)
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_lost_return_reconciles_only_against_same_wave_and_never_replays(applied):
+    handoff = InferenceHandoff()
+    calls = []
+
+    class Peer:
+        async def business_activity(self, *, wave, lease=None):
+            calls.append(lease)
+            if lease and ("release" in lease or "authorize" in lease):
+                if applied:
+                    handoff.lease(wave, lease)
+                raise httpx.ReadTimeout("reply lost")
+            if lease:
+                handoff.lease(wave, lease)
+            else:
+                handoff.observe(wave)
+            return dict(handoff.slots.snapshot(), routeGeneration=3)
+
+    grant = WaveLease()
+    assert await grant.reserve(Peer(), 3, 17, "Test", POOL["worker"], 8, POOL["free"], 6) == [7, 6, 5, 4, 3, 2]
+    assert not await grant.authorize(4, 17, 7)
+    assert not await grant.trim(4, 17, [7])
+    assert not await grant.authorize(3, 17, 7)
+    assert not await grant.authorize(3, 17, 7)
+    assert await grant.trim(3, 17, [7, 5]) == applied
+    assert not await grant.trim(3, 17, [7, 5])
+    assert calls[1:] == [{"authorize": 7}, {"release": [7, 5]}, None]
+    assert grant.background_slots == set(handoff.slots.snapshot()["backgroundSlots"])
+    await grant.release(17)
 
 
 async def test_slots_and_reader_grants_only_from_current_private_wave(tmp_path):
@@ -39,6 +134,9 @@ async def test_slots_and_reader_grants_only_from_current_private_wave(tmp_path):
             await post(1, item, 400)
         assert not (await post(1, dict(GRANT, free=[1])))["backgroundSlots"]
         assert (await post(2, GRANT))["backgroundSlots"] == [7, 6, 5, 4, 3, 2]
+        grant = await post(2, {"authorize": 7})
+        assert 0 < grant["leaseUntilNs"] - grant["authorizedNs"] <= InferenceHandoff.LEASE * 1e9
+        assert not (await post(2, {"authorize": 7}))["authorizedNs"]
         await post(2, {"release": [0]}, 400)
         ticket = time.monotonic_ns()
         wrong = await post(lease=dict(POOL, worker=[9999, 321, 456.0], verify=ticket))
@@ -255,7 +353,72 @@ def test_expired_grant_cannot_be_revived():
     gate.lease(1, GRANT)
     assert gate.slots.snapshot()["backgroundSlots"] == []
     gate.lease(2, GRANT)
-    assert gate.slots.snapshot()["leaseWave"] == 2
+    assert not gate.slots.snapshot()["leaseWave"]
+    fresh = time.monotonic_ns()
+    gate.lease(fresh, GRANT)
+    assert gate.slots.snapshot()["leaseWave"] == fresh
+
+
+def test_reader_invalidation_needs_a_full_snapshot_even_after_a_sibling_returns():
+    gate = InferenceHandoff()
+    tickets = [time.monotonic_ns() + i for i in range(4)]
+    for slot, ticket in enumerate(tickets[:3]):
+        assert gate.lease(0, dict(POOL, verify=ticket))["verifySlot"] == slot
+    for invalid in (dict(invalidate=False), dict(invalidate=True, abandon=True)):
+        with pytest.raises(ValueError):
+            gate.lease(0, dict(invalid, verify=-tickets[0]))
+    gate.lease(0, {"verify": -tickets[0], "invalidate": True})
+    gate.lease(0, {"verify": -tickets[1]})
+    assert not gate.slots.sharing
+    assert gate.lease(0, dict(POOL, verify=tickets[3], free=[0]))["verifySlot"] == -1
+    assert gate.lease(0, dict(POOL, verify=tickets[3], worker=[9999, 444, 999.]))["verifySlot"] == -1
+    assert gate.lease(0, dict(POOL, verify=tickets[3]))["verifySlot"] == -1
+    assert gate.lease(0, dict(POOL, verify=tickets[3], sampledNs=time.monotonic_ns()))["verifySlot"] == 0
+    assert gate.slots.sharing
+    for ticket in tickets[2:]:
+        gate.lease(0, {"verify": -ticket})
+
+
+@pytest.mark.parametrize("source", ["reader", "wave", "reader_expired", "wave_expired"])
+async def test_pool_invalidation_fences_late_scans_even_after_recovery(source):
+    handoff = InferenceHandoff()
+
+    class Peer:
+        async def business_activity(self, *, wave, lease=None):
+            result = handoff.lease(wave, lease)
+            return dict(handoff.slots.snapshot(), routeGeneration=1, **result)
+
+    lease = WaveLease()
+    first = time.monotonic_ns()
+    assert await lease.reserve(Peer(), 1, first, "Test", POOL["worker"], 8, POOL["free"], 6)
+    ticket = time.monotonic_ns()
+    early = time.monotonic_ns()
+    if source == "wave":
+        await lease.release(first, invalidate=True)
+    elif source == "wave_expired":
+        handoff.slots._until = 0
+    else:
+        assert handoff.lease(0, dict(POOL, verify=ticket))["verifySlot"] == 0
+        if source == "reader_expired":
+            handoff.slots._verified[ticket] = 0
+        else:
+            handoff.lease(0, {"verify": -ticket, "invalidate": True})
+        handoff.observe(-first)
+    assert not handoff.slots.snapshot()["leaseWave"] and not handoff.slots.sharing
+    handoff.lease(early, GRANT)
+    assert not handoff.slots.snapshot()["backgroundSlots"]
+    waiting = time.monotonic_ns()
+    assert handoff.lease(0, dict(POOL, verify=waiting, sampledNs=early))["verifySlot"] == -1
+    assert handoff.lease(0, dict(POOL, verify=waiting, sampledNs=time.monotonic_ns()))["verifySlot"] == 0
+    assert handoff.slots.sharing
+    late = time.monotonic_ns()
+    assert handoff.lease(0, dict(POOL, verify=late, sampledNs=early))["verifySlot"] == -1
+    for reader in (late, waiting):
+        handoff.lease(0, {"verify": -reader})
+    next_wave = time.monotonic_ns()
+    handoff.lease(next_wave, GRANT)
+    assert handoff.slots.snapshot()["leaseWave"] == next_wave
+    assert handoff.lease(next_wave, {"authorize": 7})["authorizedNs"]
 
 
 @pytest.mark.parametrize("reader", [True, False])
@@ -283,7 +446,7 @@ async def test_unconfirmed_release_disables_sharing_without_blocking_native_fore
         assert seen == [CHAT]
 
 
-async def test_native_chat_blocks_new_shared_grants_until_done_then_ninth_request_does_not_count():
+async def test_native_chat_blocks_shared_grants_and_seventeenth_request_does_not_count():
     started, release = asyncio.Event(), asyncio.Event()
 
     async def serve(request):
@@ -293,18 +456,18 @@ async def test_native_chat_blocks_new_shared_grants_until_done_then_ninth_reques
 
     async with clients(serve) as (app, web), asyncio.timeout(3), asyncio.TaskGroup() as group:
         gate = app.state.proxy.handoff
-        group.create_task(web.post(MODEL, json=CHAT))
+        chats = [group.create_task(web.post(MODEL, json=CHAT))]
         await started.wait()
         gate.lease(1, GRANT)
         assert not gate.slots.snapshot()["backgroundSlots"]
-        for _ in range(7):
-            group.create_task(web.post(MODEL, json=CHAT))
-        while gate.slots.snapshot()["mainDemand"] < 8:
+        chats.extend(group.create_task(web.post(MODEL, json=CHAT)) for _ in range(15))
+        while gate.slots.snapshot()["mainDemand"] < 16:
             await asyncio.sleep(0)
         assert (await web.post(MODEL, json=CHAT)).status_code == 429
-        assert [e[2] for e in gate.slots.snapshot()["mainEvents"]] == list(range(1, 9))
+        assert [e[2] for e in gate.slots.snapshot()["mainEvents"]] == list(range(1, 17))
         assert gate.slots.snapshot()["mainWaiting"] == 0
         release.set()
+    assert all(chat.result().status_code == 200 for chat in chats)
     assert not gate.slots.snapshot()["mainDemand"]
 
 
@@ -650,3 +813,41 @@ async def test_unpinned_chat_binds_recovery_to_first_verified_pool():
         assert gate.slots.snapshot()["mainPending"]
         gate.lease(0, {"retired": _retirement(worker=[9999, 444, 999.])})
         assert not gate.slots.snapshot()["mainDemand"]
+
+
+async def test_six_background_grants_route_sixteen_chats_to_two_pins_and_native_queue():
+    arrived, release = asyncio.Event(), asyncio.Event()
+    bodies = []
+
+    async def serve(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 16:
+            arrived.set()
+        await release.wait()
+        return httpx.Response(200)
+
+    async with clients(serve) as (app, web), asyncio.timeout(3), asyncio.TaskGroup() as group:
+        gate = app.state.proxy.handoff
+        gate.lease(1, GRANT)
+        for slot in range(2, 8):
+            assert gate.lease(1, {"authorize": slot})["authorizedNs"]
+        chats = [group.create_task(web.post(MODEL, json=CHAT)) for _ in range(16)]
+        await arrived.wait()
+        assert sorted(body["id_slot"] for body in bodies if "id_slot" in body) == [0, 1]
+        assert bodies.count(CHAT) == 14
+        state = gate.slots.snapshot()
+        # mainWaiting counts tickets before forwarding. Native queue depth
+        # comes from the model and must not be added to the 16 admissions.
+        assert state["mainDemand"] == 16 and not state["mainWaiting"]
+        assert state["mainDrain"] and state["foregroundSlots"] == [0, 1]
+        assert state["backgroundSlots"] == [7, 6, 5, 4, 3, 2]
+        gate.lease(1, {"release": [7, 6]})
+        assert gate.slots.snapshot()["mainDrain"]
+        gate.observe(-1)
+        gate.lease(2, GRANT)
+        assert not gate.slots.snapshot()["backgroundSlots"]
+        release.set()
+    assert all(chat.result().status_code == 200 for chat in chats)
+    assert not gate.slots.snapshot()["mainDemand"]
+    gate.lease(3, GRANT)
+    assert gate.slots.snapshot()["backgroundSlots"] == [7, 6, 5, 4, 3, 2]

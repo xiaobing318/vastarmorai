@@ -141,7 +141,9 @@ def test_observation_only_publication_has_no_public_text_and_expires_on_withdraw
                         lambda _, prompts, **kwargs: [vector for _ in prompts])
     settings = replace(settings, database=repo.path)
     pixel_permissions.peer(monkeypatch, repo)
-    _worker(repo, settings, []).advance(lambda: True)
+    worker = _worker(repo, settings, [])
+    assert worker.advance(lambda: True)  # Text commits before the image turn.
+    assert not worker.advance(lambda: True)
     for channel in ("copy", "image"):
         assert knowledge_vectors.score(settings, repo.head().revision, "沿途的风景", snapshot.knowledge,
                                        channels=[channel]) == {(_ID, 0): 1}

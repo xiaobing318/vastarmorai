@@ -37,7 +37,7 @@
     "llamaServer": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：配置启动器要运行的 llama-server。候选值：指定安装目录、模型根目录、预设、首选端口和附加参数的对象。影响：启动器仅通过预设选择聊天模型，每次启动使用独立的模型缓存。",
+      "description": "作用：配置启动器要运行的 llama-server。候选值：指定安装目录、模型根目录、预设、首选端口和附加参数的对象，可另设 partitionCpu。影响：启动器仅通过预设选择聊天模型，每次启动使用独立的模型缓存，按 partitionCpu 决定是否尝试为两个模型分配不同的 CPU 核心。",
       "required": [
         "installDirectory",
         "modelsRoot",
@@ -66,6 +66,11 @@
           "minimum": 1,
           "maximum": 65535,
           "description": "作用：指定内部 llama-server 首先尝试监听的回环端口。候选值：必填 1 至 65535 的整数，模板值为 31812。影响：首选端口可用时使用它，已占用时按 startup.llamaPortSearchLimit 向更高端口查找（最高 65535），范围内无可用端口时整套服务启动失败。"
+        },
+        "partitionCpu": {
+          "type": "boolean",
+          "default": true,
+          "description": "作用：控制是否自动为受管主模型和嵌入模型分配不同的 CPU 核心。候选值：true 或 false，省略时默认为 true。影响：重启整套服务后生效。true 要求 Linux x86_64 至少有 3 个物理核，每核有 1 或 2 个逻辑处理器，可混用。逻辑处理器须从 0 连续编号且全部在线可用，无 CPU 配额或亲和性限制，未手动指定线程数、绑核或外部配置，内置资料启用混合检索且 embeddingServer.device 为 gpu。按每个物理核最小的逻辑处理器编号升序，主模型和嵌入模型依次分配物理核总数的 50% 和 30%，向下取整且各至少 1 核，剩余至少 20% 的核留给其他工作。推理线程数等于各自分配的物理核数，掩码包含对应的全部逻辑处理器。false 或条件不满足时保留原有线程和核心设置。"
         },
         "arguments": {
           "type": "array",
@@ -436,8 +441,8 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 64,
-          "default": 8,
-          "description": "作用：限制网关同时接收并转发的普通模型请求数。候选值：1 至 64 的整数，省略时为 8 路。影响：额满时新请求返回 HTTP 429。增加路数可同时处理更多请求，也会增加内存需求，实际推理并发仍受模型限制。控制、查询、恢复流和 MCP 使用独立额度。"
+          "default": 16,
+          "description": "作用：限制网关从接收正文到响应结束期间同时受理的普通模型请求数。候选值：1 至 64 的整数，省略时为 16 路。影响：可用推理槽不足时，已转发的请求由 llama-server 排队。网关满额时新请求返回 HTTP 429。调大可受理更多请求，也会增加内存需求和排队时间。调小可降低内存压力，但更容易触发限流。该值不改变模型槽数，控制、查询、恢复流和 MCP 使用独立额度。"
         },
         "modelRequestBodyTimeoutSeconds": {
           "type": "integer",

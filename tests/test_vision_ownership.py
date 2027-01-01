@@ -157,7 +157,7 @@ async def test_private_backfill_does_not_preempt_public_review_or_block_real_int
                 elif cause == "version":
                     server.revision = "new"
                 else:
-                    scheduler.embedding._report("building", 1, 2, "")
+                    scheduler.embedding._report("starting", 0, 0, "加载嵌入模型")
                 result, = await asyncio.wait_for(task, 1)
             finally:
                 release_registration.set()

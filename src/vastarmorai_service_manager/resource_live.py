@@ -213,7 +213,7 @@ class LiveObserver:
             stream.failures = 0
 
     def _private_slots(self, stream: _Stream, target: EmbeddingTarget, until: float) -> tuple[list, float, float]:
-        from vastarmorai_mcp_materials.embedding_client import observe_cancelled, observe_request, request_slots
+        from vastarmorai_mcp_materials.embedding_client import observe_cancelled, observe_monitor, request_slots
 
         observed = None
 
@@ -230,7 +230,7 @@ class LiveObserver:
 
         if not target.alive():
             raise ValueError("嵌入模型进程已更改")
-        with observe_cancelled(cancelled), observe_request(mark):
+        with observe_cancelled(cancelled), observe_monitor(mark):
             rows = request_slots(target.settings, timeout=until - resource_models.monotonic())
         if not observed or not target.alive():
             raise ValueError("嵌入响应不完整或模型进程已更改")

@@ -28,7 +28,7 @@ from typing import Any
 from vastarmorai_mcp_runtime.paths import checked_path, home_environment
 from vastarmorai_mcp_runtime.runtime import published_runtime_path
 
-from . import lifecycle_gate, processes, state
+from . import lifecycle_gate, model_cpu, processes, state
 from .logging_utils import capture_child_output
 from .mcp_recovery import McpRecovery, ReadinessTimeout, StartupUnavailable
 
@@ -223,6 +223,7 @@ class Supervisor:
         self.gateway_commit = None
         self.sampler = None
         self._allow_live = False
+        self.cpu_partition: model_cpu.Partition | None = None
         self.resources = None
         self.materials_sync = None
         self.database_readers: set[str] = set()
@@ -361,7 +362,6 @@ class Supervisor:
         self.checkpoint()
         logger = self.log(role)
         external = role in ("llama", "embedding")
-        logger.info("启动 argv=%s cwd=%s", logged_llama_arguments(argv) if external else argv, cwd)
 
         child_pid = 0
 
@@ -412,6 +412,8 @@ class Supervisor:
             ):
                 environment.pop(key, None)
             self._allow_live = allow_at_launch(environment)
+            if not self._allow_live:
+                self.cpu_partition = None
         if getattr(sys, "frozen", False):
             environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         dll_directory: str | None = None
@@ -439,14 +441,36 @@ class Supervisor:
                     environment.pop("LD_LIBRARY_PATH", None)
                 else:
                     environment["LD_LIBRARY_PATH"] = original
-        try:
-            child = processes.spawn_owned(
-                argv, name=role, cwd=cwd, job=job, on_created=record_created,
+        def launch(cpus=()):
+            args, env = argv, environment
+            if cpus:
+                args = [*argv, "--threads", str(threads)]
+                env = dict(environment, HSA_OVERRIDE_CPU_AFFINITY_DEBUG="0")
+            logger.info("启动 argv=%s cwd=%s", logged_llama_arguments(args) if external else args, cwd)
+            return processes.spawn_owned(
+                args, name=role, cwd=cwd, job=job, on_created=record_created,
                 on_output=lambda stream, line: capture_child_output(
                     logger, child_pid, role, stream, line,
                 ),
-                env=environment,
+                env=env, cpus=cpus,
             )
+
+        try:
+            cpus = model_cpu.assigned(self, role) if external else ()
+            threads = len(self.cpu_partition.cores(role)) if cpus else 0
+            try:
+                child = launch(cpus)
+            except processes.AffinityUnavailable as exc:
+                # No child exists yet. Once chat is running, never silently start
+                # an unrestricted embedding worker under a partitioned binding.
+                if role != "llama" or not cpus:
+                    raise
+                logger.warning("无法设置模型 CPU 分配，沿用原线程设置：%s", exc)
+                self.cpu_partition = None
+                child = launch()
+            else:
+                if cpus:
+                    logger.info("模型 CPU 分配 %s threads=%d cpus=%s", role, threads, cpus)
         finally:
             if dll_directory is not None:
                 import ctypes
@@ -742,8 +766,13 @@ class Supervisor:
         if scheduler.vision:
             name, progress = scheduler.vision.scheduling()
             if name:
-                scheduling[f"main:{name}"] = {key: progress[key] for key in fields if key in progress}
+                main_fields = (*fields, "candidates", "compatible", "preparedWidth", "width", "waiting",
+                               "parallelSubmitted")
+                scheduling[f"main:{name}"] = {key: progress[key] for key in main_fields if key in progress}
         index = scheduler.embedding.snapshot()
+        if joint := index.get("jointProgress"):
+            report["jointProgress"] = {key: joint[key] for key in ("mode", "vision", "embedding", "reason")
+                                       if key in joint}
         if index.get("embeddingModel") and (progress := index.get("embeddingProgress")):
             scheduling["embedding:" + index["embeddingModel"]] = {
                 key: progress[key] for key in fields if key in progress
@@ -948,6 +977,8 @@ class Supervisor:
             "usageDb": str(usage_path), "adminPort": admin_port,
         })
         llama_url = None
+        if self.database_readers:
+            self.cpu_partition = model_cpu.select(self.config, preset, home_environment(os.environ.copy(), internal=False))
         first_port = raw["llamaServer"]["preferredPort"]
         for port in self.candidate_ports(first_port, startup["llamaPortSearchLimit"]):
             self.checkpoint()

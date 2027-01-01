@@ -3,7 +3,10 @@ from array import array
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from hashlib import sha256
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +17,95 @@ from tests.slot_live import native_intervals, peak
 
 
 RUN = "d" * 32
+
+
+def test_six_chat_early_resumption_cannot_reuse_the_blocked_wave_or_skip_final_budget():
+    traces = [dict(mainPinned=i < 2, mainNativeQueue=i >= 2, endNs=100 if i == 1 else 40)
+              for i in range(6)]
+    recovery = dict(budget=6, foreground=0, waiting=0, beforeIdle=True, idleSeconds=5, endedNs=100, wave=3,
+                    budgetObservedNs=101, request=41, dispatchedNs=42, authorizedNs=43, submittedNs=44,
+                    outboundNs=45, acceptedNs=47, observedNs=102, nativeTask=2, signalNs=46, completedNs=53,
+                    deliveredNs=55)
+    report = dict(wave=2, queued=4, completed=6, retained=6, busy=list(range(8)), foregroundRequests=traces,
+                  suspended=dict(budget=0, foreground=6, waiting=0, nativeQueued=4, observedNs=20, wave=2),
+                  queueClearedNs=40, recovery=recovery)
+    slot_live._check_refill(report, 6)
+    late = dict(recovery, request=105, dispatchedNs=106, authorizedNs=107, submittedNs=108, outboundNs=109,
+                signalNs=110, acceptedNs=111, completedNs=112, deliveredNs=113, observedNs=114)
+    slot_live._check_refill(dict(report, recovery=late), 6)
+    with pytest.raises(ValueError, match="新波次"):
+        slot_live._check_refill(dict(report, recovery=dict(late, wave=2)), 6)
+    for change in (dict(wave=2), dict(request=40), dict(authorizedNs=39), dict(deliveredNs=52), dict(signalNs=45),
+                   dict(nativeTask=-1), dict(budgetObservedNs=90), dict(foreground=1), dict(waiting=1), dict(budget=5)):
+        with pytest.raises(ValueError):
+            slot_live._check_refill(dict(report, recovery=recovery | change), 6)
+    for change in (dict(wave=1), dict(queueClearedNs=35), dict(retained=5), dict(completed=5),
+                   dict(foregroundRequests=[dict(traces[0], mainPinned=False), *traces[1:]])):
+        with pytest.raises(ValueError):
+            slot_live._check_refill(report | change, 6)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal cleanup")
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_mixed_search_one_signal_stops_the_log_worker(tmp_path, sig):
+    # Signal only this isolated child, using the same signal policy as slot_live.main.
+    script = """
+import asyncio, os, signal, sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from tests import slot_live, vision_index_probe as probe
+
+@asynccontextmanager
+async def connect(*args):
+    yield None
+
+sig = getattr(signal, sys.argv[1])
+signal.signal(sig, signal.default_int_handler)
+slot_live.customer_stack.connect = connect
+probe._instance = lambda *_: ("run", SimpleNamespace(parallel=8, pid=123))
+db = Path(sys.argv[2]) / "stack/home/data/profile/db"
+
+def interrupt():
+    os.kill(os.getpid(), sig)
+    return False
+
+try:
+    asyncio.run(slot_live.semantic_trials("local", "test", db, mixed=True, timeout=600, exhausted=interrupt))
+except KeyboardInterrupt:
+    print("cancelled")
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, sig, str(tmp_path)],
+                            cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+                            timeout=15, capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.strip() == "cancelled", result.stderr
+
+
+def test_mixed_search_only_finishes_when_fixed_publication_and_both_indices_are_done():
+    expected = {("sample", str(i)): str(i) for i in range(48)}
+    entries = [dict(id=i, dataset="sample", name=str(i), digest=str(i), revision="r", state="ready", pending=0)
+               for i in range(48)]
+    jobs = [dict(action=k, total=48, done=48, status="completed", dataset="sample", batchId="one")
+            for k in ("import", "enrich")]
+    index = dict(revision="r", textDone=48, textTotal=48, imageDone=0, imageTotal=0, reason="")
+    rows = dict(revision="r", entries=entries, jobs=jobs, knowledgeIndex=index)
+    info = dict(revision="r", hybridStatus="ready", indexProgress=dict(done=5, total=5),
+                embeddingProgress=dict(parallelActive=0))
+
+    def read(path, timeout):
+        assert 0 < timeout <= 1
+        return SimpleNamespace(raise_for_status=lambda: SimpleNamespace(
+            json=lambda: rows if path.endswith("/knowledge/status") else info), status_code=200)
+
+    client = SimpleNamespace(get=read)
+    assert slot_live._search_exhausted(client, expected)
+    for target, key, value in [(entries[-1], "pending", 1), (entries[-1], "state", "waiting"),
+                               (jobs[-1], "status", "running"), (index, "textDone", 47),
+                               (index, "revision", "older"), (info, "revision", "newer"),
+                               (info, "hybridStatus", "waiting"), (info["embeddingProgress"], "parallelActive", 1)]:
+        old, target[key] = target[key], value
+        assert not slot_live._search_exhausted(client, expected)
+        target[key] = old
 
 
 @pytest.mark.parametrize("official,first,second,expected", [
@@ -76,7 +168,9 @@ def test_preset_evidence_uses_verified_profile_copies(tmp_path):
     template = source.with_suffix(".embedding.json")
     (folder / template.name).write_bytes(template.read_bytes())
     config = tmp_path / "vastarmorai.json"
+    config.write_text('{"gateway":{"maxConcurrentModelRequests":16}}')
     proof = slot_live._preset_evidence(config, model)
+    assert proof["maxConcurrentModelRequests"] == 16
     actual = folder / (model + ".ini")
     assert proof["main"]["sha256"] == sha256(actual.read_bytes()).hexdigest()
     assert proof["main"]["cacheRamMiB"] == 0 and proof["embedding"]["cacheRamMiB"] is None
@@ -84,6 +178,171 @@ def test_preset_evidence_uses_verified_profile_copies(tmp_path):
     actual.write_bytes(actual.read_bytes().replace(b"cache-ram = 0", b"cache-ram = 1024"))
     with pytest.raises(ValueError, match="预设不一致"):
         slot_live._preset_evidence(config, model)
+
+
+def test_cpu_evidence_matches_role_identity_and_uses_worker_affinity(tmp_path, monkeypatch):
+    import psutil
+
+    runtime = dict(runId=RUN, processes=dict(llama=dict(pid=100)))
+    settings = SimpleNamespace(pid=200, worker_port=8020, worker_pid=202, worker_started=1798675199.)
+    presets = dict(main={}, embedding={})
+    main = (8010, 101, 1798675199.)
+    monkeypatch.setattr(slot_live, "_main_worker", lambda *_: main)
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 1798675199.,
+                                                                       is_running=lambda: True))
+    monkeypatch.setattr(slot_live.os, "sched_getaffinity", {101: {4, 1, 3}, 202: {8, 6}}.__getitem__, raising=False)
+    folder = tmp_path / RUN
+    folder.mkdir()
+    for role, router, port, threads in (("llama", 100, 8010, 2), ("embedding", 200, 8020, 1)):
+        line = (f"2026-12-31T00:00:00.000+00:00 INFO runId={RUN} role={role} pid=42 "
+                f"[child_pid={router} role={role} stdout] [{port}] 0.00.569.104 I cmn          init: "
+                f"llama threadpool init, n_threads = {threads}\n")
+        (folder / f"{role}.log.1").write_text(line)
+        (folder / f"{role}.log").write_text(line.replace(str(port), "8011") + line.replace("0.00.", "0.04.")
+                                          + line.replace(f"child_pid={router}", "child_pid=88"))
+    args = tmp_path, runtime, "test", settings, presets
+    workers = slot_live._cpu_evidence(*args, required=True)
+    assert workers == {"main": main, "embedding": (8020, 202, 1798675199.)}
+    assert presets == dict(main=dict(threadpoolThreads=2, allowedCpus=[1, 3, 4]),
+                           embedding=dict(threadpoolThreads=1, allowedCpus=[6, 8]))
+    with pytest.raises(ValueError, match="驻留进程"):
+        slot_live._worker_cpus((8010, 101, 1798675198.))
+    (folder / "embedding.log.1").unlink()
+    with pytest.raises(ValueError, match="线程池"):
+        slot_live._cpu_evidence(*args, required=True)
+    assert slot_live._cpu_evidence(*args, required=False) == {"main": main}
+
+
+def _partition_host(tmp_path, monkeypatch, cores):
+    cpus = {cpu for core in cores for cpu in core}
+    monkeypatch.setattr(slot_live, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(slot_live, "platform", SimpleNamespace(machine=lambda: "x86_64"))
+    monkeypatch.setattr(slot_live, "os", SimpleNamespace(sched_getaffinity=lambda _: cpus))
+    for name in ("present", "online"):
+        (tmp_path / name).write_text(f"0-{len(cpus) - 1}\n")
+    for core in cores:
+        separator = "-" if core[-1] == core[0] + 1 else ","
+        for cpu in core:
+            folder = tmp_path / f"cpu{cpu}/topology"
+            folder.mkdir(parents=True)
+            (folder / "thread_siblings_list").write_text(separator.join(map(str, core)))
+    return cpus
+
+
+@pytest.mark.parametrize("cores,main,embedding", [
+    ([(i,) for i in range(3)], 1, 1),
+    ([(0, 5), (1,), (2, 6), (3,), (4,)], 2, 1),
+    ([(i,) for i in range(7)], 3, 2),
+    ([(i * 2, i * 2 + 1) for i in range(10)], 5, 3),
+    ([(i, i + 16) for i in range(16)], 8, 4),
+    ([(i, i + 24) for i in range(24)], 12, 7),
+])
+def test_partition_reconstructs_whole_smt_cores(tmp_path, monkeypatch, cores, main, embedding):
+    _partition_host(tmp_path, monkeypatch, cores)
+    end = main + embedding
+    expected = dict(main=cores[:main], embedding=cores[main:end], reserve=cores[end:])
+    profiles = {role: dict(threadpoolThreads=len(expected[role]),
+                           allowedCpus=sorted(i for core in expected[role] for i in core))
+                for role in ("main", "embedding")}
+    assert slot_live._partition_cores(profiles, tmp_path) == expected
+    for role, profile in profiles.items():
+        for change in (dict(threadpoolThreads=profile["threadpoolThreads"] + 1),
+                       dict(allowedCpus=profile["allowedCpus"][:-1])):
+            with pytest.raises(ValueError, match=role):
+                slot_live._partition_cores(profiles | {role: profile | change}, tmp_path)
+
+
+@pytest.mark.parametrize("raw", ["0", "0,4", "0,3,4", "0-3", "0,0", "3,0", "1,3", "0,9", ""])
+def test_partition_rejects_inconsistent_siblings(tmp_path, monkeypatch, raw):
+    _partition_host(tmp_path, monkeypatch, [(0, 3), (1, 4), (2, 5)])
+    (tmp_path / "cpu0/topology/thread_siblings_list").write_text(raw)
+    with pytest.raises(ValueError, match="SMT"):
+        slot_live._partition_cores({}, tmp_path)
+
+
+def test_partition_needs_three_physical_cores_and_complete_host(tmp_path, monkeypatch):
+    cpus = _partition_host(tmp_path, monkeypatch, [(0, 2), (1, 3)])
+    with pytest.raises(ValueError, match="物理核"):
+        slot_live._partition_cores({}, tmp_path)
+    for name in ("online", "present"):
+        (tmp_path / name).write_text("0-2")
+        with pytest.raises(ValueError, match="在线"):
+            slot_live._partition_cores({}, tmp_path)
+        (tmp_path / name).write_text("0-3")
+    cpus.remove(1)
+    with pytest.raises(ValueError, match="亲和性"):
+        slot_live._partition_cores({}, tmp_path)
+    slot_live.platform.machine = lambda: "aarch64"
+    with pytest.raises(ValueError, match="x86_64"):
+        slot_live._partition_cores({}, tmp_path)
+
+
+def test_thread_masks_require_full_leader_and_all_live_tids_inside_partition(monkeypatch):
+    import psutil
+
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 10., is_running=lambda: True))
+    masks = {11: {0, 2}, 12: {2}}
+
+    def affinity(tid):
+        if tid not in masks:
+            raise ProcessLookupError
+        return masks[tid]
+
+    monkeypatch.setattr(slot_live, "os", SimpleNamespace(sched_getaffinity=affinity, listdir=lambda _: ["11", "12", "13"],
+                                                       path=SimpleNamespace(exists=lambda _: False)))
+    snapshot = slot_live._thread_masks(11, 10., {0, 2})
+    assert snapshot["checkedTids"] == 2 and snapshot["departed"] == 1
+    assert [m["allowedCpus"] for m in snapshot["masks"]] == [[0, 2], [2]]
+    with pytest.raises(ValueError, match="代次"):
+        slot_live._thread_masks(11, 9., {0, 2})
+    for tid, changed in ((11, {2}), (12, {0, 3}), (12, set())):
+        with monkeypatch.context() as change:
+            change.setitem(masks, tid, changed)
+            with pytest.raises(ValueError, match="掩码"):
+                slot_live._thread_masks(11, 10., {0, 2})
+
+
+@pytest.mark.parametrize("within", [True, False])
+def test_partition_samples_both_roles_during_real_request_window(tmp_path, monkeypatch, within):
+    from threading import Event, current_thread
+    from tests import vision_index_probe
+
+    main = (8010, 101, 10.)
+    settings = SimpleNamespace(pid=200, started=20.)
+    sampled = Event()
+
+    def sample(pid, started, cpus):
+        if current_thread().name.startswith("partition"):
+            sampled.set()
+        return dict(checkedTids=3, pid=pid)
+
+    monkeypatch.setattr(slot_live, "_thread_masks", sample)
+    monkeypatch.setattr(slot_live, "_partition_cores", lambda _: {"reserve": []})
+    monkeypatch.setattr(slot_live, "_main_worker", lambda *_: main)
+    monkeypatch.setattr(vision_index_probe, "_instance", lambda *_: (RUN, settings))
+    result = {}
+    monkeypatch.setattr(slot_live, "_save", lambda out, run, name, row: result.update(row))
+    trial = dict(run=RUN, presets=dict(main=dict(allowedCpus=[0]), embedding=dict(allowedCpus=[1])),
+                 cpuWorkers=dict(main=main, embedding=(8020, 201, 21.)))
+    runtime = dict(processes=dict(llama=dict(pid=100, createTime=9.)))
+
+    def observe():
+        with slot_live._verify_partition(SimpleNamespace(model="test", output=tmp_path), trial,
+                                         runtime, settings, None, None) as wake:
+            wake.set()
+            assert sampled.wait(2)
+            trial["overflow"] = dict(foregroundRequests=[dict(mainForwardNs=0, endNs=10**20 if within else 1)])
+
+    if within:
+        observe()
+        assert result["verified"] and result["pressureSamples"]
+    else:
+        with pytest.raises(ValueError, match="前台请求窗口"):
+            observe()
+        assert not result["verified"]
+    assert result["samples"][0]["phase"] == "before" and result["samples"][-1]["phase"] == "after"
+    assert result["processChecks"] == 4 * len(result["samples"]) >= 12
+    assert result["tidChecks"] == result["processChecks"] * 3
 
 
 def event(slot, task, tick, *, end=False, port=30123, run=RUN):
@@ -128,13 +387,13 @@ def test_chat_rejects_clock_drift_before_matching_native_tasks(tmp_path, monkeyp
         slot_live.chat_trials("http://127.0.0.1:1", "test", tmp_path, RUN, 1, rounds=1, items=1)
 
 
-def test_native_foreground_needs_eight_concurrent_slots_in_same_process(tmp_path, monkeypatch):
+def test_native_foreground_records_short_tasks_without_requiring_eight_slot_overlap(tmp_path, monkeypatch):
     folder = tmp_path / RUN
     folder.mkdir()
     log = folder / "supervisor.log"
     log.write_text("materials-index complete monotonic_ns=4 pid=100 batch=1 kind=text count=6\n")
     worker = SimpleNamespace(pid=100, started=123.0, parallel=8)
-    calls = [dict(pid=100, started=123.0, sentNs=20 + i, headersNs=80 + i) for i in range(8)]
+    calls = [dict(pid=100, started=123.0, sentNs=20 + i, headersNs=80 + i, queryIndex=i) for i in range(8)]
     rows = [dict(pid=100, port=3789, task=30 + i, slot=i, start=30 + i, end=55 + i,
                  startNs=130 + i, endNs=155 + i) for i in range(8)]
     monkeypatch.setattr(slot_live, "native_intervals", lambda *_: rows)
@@ -144,15 +403,16 @@ def test_native_foreground_needs_eight_concurrent_slots_in_same_process(tmp_path
         return slot_live._foreground(tmp_path, RUN, worker, 10, 90, calls, 100)
 
     assert verify() == rows
-    for change in (dict(pid=101), dict(port=5000), dict(slot=1), dict(task=31),
-                   dict(end=37), dict(startNs=200), dict(endNs=222)):
+    rows[0]["end"] = 37
+    assert verify() == rows
+    for change in (dict(pid=101), dict(port=5000), dict(slot=8)):
         original = rows[0]
         rows[0] = original | change
         with pytest.raises(ValueError, match="原生任务"):
             verify()
         rows[0] = original
     calls[-1]["started"] += 1
-    with pytest.raises(ValueError, match="同时在途"):
+    with pytest.raises(ValueError, match="同一模型"):
         verify()
     calls[-1]["started"] -= 1
     log.write_text("materials-embedding sent monotonic_ns=23 pid=100 wave=9 request=3 count=6\n")
@@ -474,3 +734,47 @@ def test_baseline_readback_is_distinct_from_candidate_scoring(monkeypatch, tmp_p
     log.unlink()
     with pytest.raises(ValueError, match="原生嵌入记录"):
         slot_live._baseline_readback(*args, official=True)
+
+
+
+def test_official_index_deferral_is_not_a_native_completion(tmp_path, monkeypatch):
+    path = tmp_path / RUN
+    path.mkdir()
+    def event(name, at, batch):
+        return (f"2026-12-31T00:00:00.000+00:00 DEBUG runId={RUN} materials-index {name} "
+                f"monotonic_ns={at} pid=100 batch={batch} kind=text count=6 source=official\n")
+
+    timeline = event("dispatch", 1, 1) + event("deferred", 2, 1)
+    for start in range(10, 90, 10):
+        timeline += event("dispatch", start, start) + event("sent", start+1, start) + event("complete", start+2, start)
+    stamp = 1798675200 * 10**9
+    rows = [dict(pid=100, port=8000, slot=i % 6, task=i, start=i // 6 * 2, end=i // 6 * 2 + 1,
+                 startNs=stamp, endNs=stamp + 1) for i in range(48)]
+    monkeypatch.setattr(slot_live, "native_intervals", lambda *_: rows)
+    file = path / "supervisor.log"
+    file.write_text(timeline)
+    identity = dict(pid=100, started=1798675198., parallel=8, worker_port=8000, worker_pid=123,
+                    worker_started=1798675199.)
+    current = SimpleNamespace(**identity)
+    result, = slot_live.index_trials(tmp_path, RUN, 48, settings=current)
+    assert result["items"] == 48 and result["firstNs"] == 1 and result["deferred"] == 1
+    assert len(result["receipts"]) == 8 and result["peak"] == 6
+    assert result["receipts"][0] == dict(dispatchNs=10, sentNs=11, completeNs=12, count=6)
+    legacy = SimpleNamespace(**dict(identity, parallel=None, worker_pid=None, worker_started=None, worker_port=None))
+    previous, = slot_live.index_trials(tmp_path, RUN, 48, settings=legacy, legacy=True)
+    assert previous["generation"]["workerPid"] is None
+    for changed in (dict(pid=200), dict(worker_started=1798675201.), dict(worker_port=9000),
+                    dict(worker_pid=None), dict(parallel=4)):
+        with pytest.raises(ValueError):
+            slot_live.index_trials(tmp_path, RUN, 48, settings=SimpleNamespace(**dict(identity, **changed)))
+    rows[-1]["port"] = 9000
+    for snapshot, historical in ((current, False), (legacy, True)):
+        with pytest.raises(ValueError, match="端口"):
+            slot_live.index_trials(tmp_path, RUN, 48, settings=snapshot, legacy=historical)
+    rows[-1]["port"] = 8000
+    for invalid in (timeline.replace("deferred", "interrupted"), timeline.replace("complete", "deferred"),
+                    timeline.replace(event("sent", 11, 10), ""), timeline + event("sent", 11, 10),
+                    timeline + event("dispatch", 91, 91)):
+        file.write_text(invalid)
+        with pytest.raises(ValueError):
+            slot_live.index_trials(tmp_path, RUN, 48, settings=current)

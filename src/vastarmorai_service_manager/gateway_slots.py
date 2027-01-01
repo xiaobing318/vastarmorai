@@ -75,7 +75,10 @@ class SlotCoordinator:
         self._pending: dict[int, _Pending] = {}
         self._excess = 0
         self._background: set[int] = set()
+        self._authorized: set[int] = set()
         self._free: set[int] = set()
+        self._stale = False
+        self._invalidated_ns = 0
         self._native: set[int] = set()
         self._wave = self._last_wave = 0
         self._verified: dict[int, float] = {}
@@ -86,7 +89,8 @@ class SlotCoordinator:
     @property
     def sharing(self) -> bool:
         self._expire()
-        return self._pool is not None and not (self._blocked or self._draining or self._pending or self._native)
+        return self._pool is not None and not (
+            self._stale or self._blocked or self._draining or self._pending or self._native)
 
     @property
     def wave(self) -> int:
@@ -102,21 +106,39 @@ class SlotCoordinator:
         now = time.monotonic()
         if self._wave and now >= self._until:
             self._wave = 0
-            self._draining = False
             self._background.clear()
-            self._free.clear()
+            self._authorized.clear()
+            self._invalidate()
             self._discard_unused_pool()
         for key, expires in tuple(self._verified.items()):
             if expires <= now:
                 if key in self._front:
-                    self._leave(key)
-                    self._free.clear()
+                    self._invalidate()
+                    self._leave(key, confirmed=False)
                 del self._verified[key]
 
     def _discard_unused_pool(self):
         if not self._wave and not self._occupied:
             self._pool = None
             self._free.clear()
+
+    def _seal(self):
+        # Automatic allocation and disconnected native producers can reuse
+        # slots behind our back. Even their eventual completion cannot make
+        # an earlier free list trustworthy again.
+        self._draining = bool(self._wave)
+        self._free.clear()
+
+    def _invalidate(self):
+        # Keep the watermark even after recovery. A second caller can still
+        # be carrying a snapshot begun before the pool became untrustworthy.
+        self._invalidated_ns = time.monotonic_ns()
+        self._stale = True
+        self._seal()
+
+    def _may_assign(self) -> bool:
+        return (not self._waiting and not self._blocked and not self._draining and not self._pending
+                and not self._native and None not in self._front.values())
 
     def _enter(self, key: int) -> int:
         for pending in self._pending.values():
@@ -129,7 +151,7 @@ class SlotCoordinator:
         slot = self._front.pop(key)
         self._waiting.discard(key)
         self._native.discard(key)
-        if slot is not None and confirmed and not self._draining and not self._native:
+        if slot is not None and confirmed and not (self._stale or self._draining or self._native):
             self._free.add(slot)
         self._discard_unused_pool()
         return self._activity.demand(-1)[0]
@@ -169,7 +191,7 @@ class SlotCoordinator:
         identity = request.headers.get("x-conversation-id", "")
         accepted = getattr(request.state, "mainAccepted", None)
         if (not confirmed and accepted is not False and getattr(request.state, "mainSubmitted", False)
-                and (identity or self._front[key] is not None or getattr(request.state, "mainNativeQueue", False))
+                and (identity or self._front[key] is not None or key in self._native)
                 and not (proof and proof.done)):
             # Never unpin on a broken transport. Retain no request, credentials
             # or generated text. A replay needs the original completion ID.
@@ -197,6 +219,7 @@ class SlotCoordinator:
                 key = 0
                 self._front[key] = None
             self._pending[key] = pending
+            self._seal()
             self._discard_unused_pool()
             return
         request.state.mainEndNs = self._leave(key, confirmed=confirmed)
@@ -265,16 +288,19 @@ class SlotCoordinator:
     def observe(self, wave: int, until: float):
         self._expire()
         if self._wave and wave == -self._wave:
-            if not self._draining:
+            if not (self._draining or self._pending or self._native):
                 self._free.update(self._background)
             self._background.clear()
+            self._authorized.clear()
             self._wave = 0
             self._draining = False
             self._discard_unused_pool()
         elif self._wave and wave == self._wave:
             self._until = until
 
-    def _available(self, pool: _Pool, free: set[int]) -> set[int]:
+    def _available(self, pool: _Pool, free: set[int], sampled_ns: int) -> set[int]:
+        if type(sampled_ns) is not int or not self._invalidated_ns < sampled_ns <= time.monotonic_ns():
+            return set()
         if self._blocked or self._draining or self._pending or self._native or self._pool and pool != self._pool:
             return set()
         owned = self._occupied | self._background
@@ -296,13 +322,33 @@ class SlotCoordinator:
             if self._wave == wave:
                 self._block()
             return {}
+        if lease.keys() == {"invalidate"} and lease["invalidate"] is True:
+            if self._wave == wave:
+                self._invalidate()
+                self.observe(-wave, until)
+            return {}
+        if lease.keys() == {"authorize"}:
+            slot = lease["authorize"]
+            if type(slot) is not int or slot < 0:
+                raise ValueError("Invalid slot authorization")
+            # A reservation is not permission to send. This decision shares
+            # the foreground event loop and cannot be replayed within a wave.
+            if (wave == self._wave and slot in self._background and slot not in self._authorized
+                    and self._may_assign()
+                    and len(self._authorized) < background_limit(self._pool.total, len(self._front))):
+                self._authorized.add(slot)
+                # Return the actual renewal boundary, including any time
+                # spent on IPC. Later heartbeats cannot extend this ticket.
+                return {"authorizedNs": time.monotonic_ns(), "leaseUntilNs": int(until * 1e9)}
+            return {"authorizedNs": 0}
         if lease.keys() == {"release"}:
             if wave == self._wave:
                 returned = _indices(lease["release"], self._pool.total)
                 if not returned <= self._background:
                     raise ValueError("Invalid partial return")
                 self._background.difference_update(returned)
-                if not self._draining:
+                self._authorized.difference_update(returned)
+                if not (self._draining or self._pending or self._native):
                     self._free.update(returned)
             return {}
         if lease.keys() != {"model", "worker", "total", "free", "width"}:
@@ -315,11 +361,13 @@ class SlotCoordinator:
             return {}
         self._last_wave = wave
         width = min(width, background_limit(pool.total, len(self._front)))
-        available = self._available(pool, free)
-        if width and available:
+        # The supervisor starts this wave ID before reading the native pool.
+        available = self._available(pool, free, wave)
+        if width and available and self._may_assign():
             self._pool, self._wave, self._until = pool, wave, until
             self._background = set(sorted(available, reverse=True)[:width])
             self._free = available - self._background
+            self._stale = False
         return {}
 
     def _block(self):
@@ -328,6 +376,7 @@ class SlotCoordinator:
         self._blocked = True
         self._free.clear()
         self._background.clear()
+        self._authorized.clear()
         self._wave = 0
         self._draining = False
         self._discard_unused_pool()
@@ -340,15 +389,22 @@ class SlotCoordinator:
             raise ValueError("Invalid verification request")
         if key < 0:
             abandon = lease.keys() == {"verify", "abandon"} and lease["abandon"] is True
-            if lease.keys() != {"verify"} and not abandon:
+            invalidate = lease.keys() == {"verify", "invalidate"} and lease["invalidate"] is True
+            if lease.keys() != {"verify"} and not (abandon or invalidate):
                 raise ValueError("Invalid verification return")
             self._verified[-key] = time.monotonic() + BUDGET
             if -key in self._front:
                 if abandon:
                     self._block()
-                self._leave(-key, confirmed=not abandon)
+                elif invalidate:
+                    # The reader never submitted. Let the current wave
+                    # finish, then require fresh pool evidence. Another
+                    # reader returning its own slot cannot restore this list.
+                    self._invalidate()
+                self._leave(-key, confirmed=not (abandon or invalidate))
             return -1
-        if lease.keys() != {"verify", "model", "worker", "total", "free"}:
+        fields = {"verify", "model", "worker", "total", "free"}
+        if lease.keys() not in (fields, fields | {"sampledNs"}):
             raise ValueError("Invalid verification grant")
         pool, free = _snapshot(lease)
         if key not in self._front:
@@ -360,11 +416,14 @@ class SlotCoordinator:
             self._verified[key] = time.monotonic() + BUDGET
         if self._front[key] is not None:
             return self._front[key] if self._pool == pool else -1
-        if available := self._available(pool, free):
+        # The original ticket predates the first scan. Repeated scans for
+        # that same waiter carry their own newer observation time.
+        if available := self._available(pool, free, lease.get("sampledNs", key)):
             slot = min(available)
             self._pool, self._front[key] = pool, slot
             self._waiting.discard(key)
             self._free = available - {slot}
+            self._stale = False
             return slot
         return -1
 
@@ -381,7 +440,6 @@ class SlotCoordinator:
         # Automatic assignment can reuse any completed lane, even between
         # two activity samples. Seal the whole wave until its owner returns it.
         self._native.add(key)
-        self._draining = bool(self._wave)
+        self._seal()
         request.state.mainNativeQueue = self._draining
-        self._free.clear()
         return None

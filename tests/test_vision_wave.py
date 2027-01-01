@@ -12,7 +12,7 @@ import pytest
 from tests.fixtures.vision_wave import server
 from tests.fixtures.vision_policy import trial
 from tests.vision_telemetry import LiveSample
-from vastarmorai_service_manager.materials_sync import vision_model as model, vision_wave as wave
+from vastarmorai_service_manager.materials_sync import vision, vision_model as model, vision_wave as wave
 from vastarmorai_service_manager.materials_sync.vision import _Pause, _Unreleased
 from vastarmorai_service_manager.materials_sync.vision_execution import capture
 
@@ -42,6 +42,7 @@ def _share(trial, foreground=(0, 1)):
     server.pressure_ns = server.wave = 0
     server.pressure_history = ()
     server.reservations, server.returned = [], []
+    server.authorized = []
 
     async def reserve(wave_id, name, worker, total, free, width):
         assert not server.wave and worker == server.worker and total == 8
@@ -58,9 +59,19 @@ def _share(trial, foreground=(0, 1)):
         server.returned.append(set(slots))
         return True
 
-    async def release(wave_id, *, abandon):
+    async def authorize(wave_id, slot):
+        assert wave_id == server.wave
+        assert slot in server.reservations[0] and slot not in server.authorized
+        if server.native_queue or not server.limit:
+            return None
+        server.authorized.append(slot)
+        stamp = time.monotonic_ns()
+        return stamp, stamp + 1_100_000_000
+
+    async def release(wave_id, *, abandon, invalidate=False):
         if server.wave == wave_id:
             server.abandoned = abandon
+            server.invalidated = invalidate
             server.wave, server.shared = 0, False
 
     async def ready(_):
@@ -71,6 +82,9 @@ def _share(trial, foreground=(0, 1)):
 
     server.reserve_wave, server.trim_wave, server.release_wave = reserve, trim, release
     server.ready = ready
+    server.ready_wave = lambda: server.ready(0)
+    server.authorize_wave = authorize
+    server.defer_wave = lambda: _pressure(server, 0)
     return server
 
 
@@ -146,7 +160,8 @@ async def test_shared_reduction_only_seals_unsubmitted_tail_during_prefill(trial
     await server.wait(lambda: len(server.issued) == submitted)
     _pressure(server, limit)
     await server.wait(lambda: server.sampled_pressure == server.pressure_ns)
-    assert not server.ended and not server.returned
+    assert not server.ended
+    assert server.returned == ([set(range(2, 8 - expected))] if expected < 6 else [])
     server.prefill[slot].set()
     await server.wait(lambda: len(server.issued) == expected)
     for event in server.finish:
@@ -232,6 +247,188 @@ async def test_shared_limit_rechecked_between_lane_creation_and_http_submission(
     assert not server.status()["cancelled"] and not server.vision.unreleased
 
 
+@pytest.mark.parametrize("change", ["cancel", "policy", "capacity", "pressure"])
+async def test_shared_final_grant_rechecks_local_state_after_encoding_and_before_send(trial, monkeypatch, change):
+    server = _share(trial)
+    encode, authorize = model.json.dumps, server.authorize_wave
+    encoded = []
+
+    def record(body, *args, **kwargs):
+        value = encode(body, *args, **kwargs)
+        if isinstance(body, dict) and "id_slot" in body:
+            encoded.append(body["id_slot"])
+        return value
+
+    async def intervene(wave_id, slot):
+        assert encoded == [slot]
+        stamp = await authorize(wave_id, slot)
+        if change == "policy":
+            trial.change()
+        elif change == "capacity":
+            monkeypatch.setattr(trial.vision.capacity, "authorized", lambda: False)
+        elif change == "pressure":
+            _pressure(server, 0)
+        else:
+            trial.cancelled = True
+        return stamp
+
+    monkeypatch.setattr(model.json, "dumps", record)
+    server.authorize_wave = intervene
+    results = await asyncio.gather(*(trial.submit() for _ in range(6)), return_exceptions=True)
+    assert all(isinstance(result, _Pause) for result in results)
+    assert encoded == server.authorized == [7]
+    assert not server.issued and not server.wave and not server.vision.unreleased
+
+
+async def test_shared_denial_defers_tail_and_delivers_submitted_siblings(trial):
+    server = _share(trial)
+    authorize = server.authorize_wave
+
+    async def deny(wave_id, slot):
+        if slot == 6:
+            return 0
+        return await authorize(wave_id, slot)
+
+    server.authorize_wave = deny
+    tasks = [trial.submit() for _ in range(6)]
+    await server.wait(lambda: server.returned)
+    assert server.returned == [{2, 3, 4, 5, 6}]
+    assert server.authorized == server.issued == [7]
+    assert server.status()["parallelSubmitted"] == 1
+    server.finish[7].set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert results[0] == "7" and all(isinstance(item, _Pause) for item in results[1:])
+    assert not server.abandoned and not server.vision.unreleased
+
+
+@pytest.mark.parametrize("fault", ["preflight", "postflight", "stalled"])
+async def test_shared_final_admission_and_lease_expiry_preserve_accepted_siblings(trial, monkeypatch, fault):
+    server = _share(trial)
+    offset = 0
+    checks = []
+    outbound = trial.vision.outbound
+
+    def admit(rows, costs, slots):
+        assert len(rows) == 8 and slots == [7, 6, 5, 4, 3, 2]
+        checks.append(len(server.authorized))
+        return len(checks) != {"preflight": 3, "postflight": 4, "stalled": 0}[fault]
+
+    def stalled(execution, level, until_ns):
+        nonlocal offset
+        if len(server.authorized) == 2 and fault == "stalled":
+            # A synchronous lock stall cannot be caught by asyncio.timeout.
+            offset = 1_100_000_000
+        return outbound(execution, level, until_ns)
+
+    monkeypatch.setattr(vision, "time", SimpleNamespace(monotonic_ns=lambda: time.monotonic_ns() + offset))
+    monkeypatch.setattr(trial.vision.capacity, "can_submit", admit)
+    monkeypatch.setattr(trial.vision, "outbound", stalled)
+    tasks = [trial.submit() for _ in range(6)]
+    await server.wait(lambda: server.returned)
+    assert server.issued == [7]
+    assert server.authorized == ([7] if fault == "preflight" else [7, 6])
+    assert checks == ([0, 1, 1] if fault == "preflight" else [0, 1, 1, 2])
+    assert server.returned == [{2, 3, 4, 5, 6}]
+    server.finish[7].set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert results[0] == "7" and all(isinstance(r, _Pause) for r in results[1:])
+    assert not server.vision.unreleased
+    assert not any("materials-vision outbound " in r.message and " slot=6 " in r.message
+                   for r in trial.caplog.records)
+
+
+@pytest.mark.parametrize("purpose", ["understand", "confirm"])
+async def test_expired_lane_cannot_publish_a_reasoning_level_or_confirmation(trial, monkeypatch, purpose):
+    server = _share(trial)
+    monkeypatch.setattr(vision, "time", SimpleNamespace(monotonic_ns=lambda: time.monotonic_ns() + 1_100_000_000))
+    operation = partial(model.complete, prompt="private")
+    operation.purpose = purpose
+    before = server.vision.reasoning()
+    progress = server.status()
+    with pytest.raises(_Pause):
+        await trial.submit(operation)
+    assert server.authorized == [7] and not server.issued
+    after = server.vision.reasoning()
+    assert after["actualByStage"] == before["actualByStage"] == {}
+    assert after.get("confirmation") == before.get("confirmation")
+    assert all(server.status()[key] == progress[key] for key in ("reasoningEffort", "stage"))
+    assert not server.status()["parallelSubmitted"]
+    assert not hasattr(operation, "input_digest")
+
+
+async def test_partial_return_can_restore_dispatch_without_preempting_submitted_sibling(trial):
+    server = _share(trial)
+    trim = server.trim_wave
+
+    async def restore(wave_id, slots):
+        assert server.limit == 0 and slots == [7]
+        confirmed = await trim(wave_id, slots)
+        # The return itself supplies the third stable foreground observation.
+        _pressure(server, 6)
+        return confirmed
+
+    server.trim_wave = restore
+    tasks = [trial.submit() for _ in range(2)]
+    await server.wait(lambda: len(server.issued) == 2 and all(r["accepted"] for r in server.status()["requests"]))
+    _pressure(server, 0)
+    await server.wait(lambda: server.sampled_pressure == server.pressure_ns)
+    server.finish[7].set()
+    await server.wait(lambda: server.returned and server.sampled_pressure == server.pressure_ns)
+    assert server.returned == [{7}] and not server.status()["cancelled"]
+    assert server.status()["parallelSubmitted"] == 1
+    server.finish[6].set()
+    assert await asyncio.gather(*tasks) == ["7", "6"]
+    assert not server.abandoned and not server.vision.unreleased
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_post_terminal_resident_failure_is_recoverable(trial, monkeypatch, replacement):
+    server = _share(trial)
+
+    async def resident(_):
+        if server.issued and not server.status()["requests"]:
+            if replacement:
+                return 10001, 901, 2345.0
+            raise httpx.ReadTimeout("late identity check")
+        return server.worker
+
+    monkeypatch.setattr(model, "resident", resident)
+    tasks = [trial.submit() for _ in range(6)]
+    await server.wait(lambda: len(server.issued) == 6 and all(r["accepted"] for r in server.status()["requests"]))
+    for slot in server.issued:
+        server.finish[slot].set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(isinstance(r, _Pause) for r in results)
+    assert server.invalidated and not server.abandoned and not server.vision.unreleased
+    assert not server.scheduler.embedding.joint.blocked()
+    assert not any("materials-vision delivered " in row.message for row in trial.caplog.records)
+
+
+@pytest.mark.parametrize("same_task", [True, False])
+async def test_shared_terminal_lane_early_return_requires_its_later_idle_task(trial, same_task):
+    server = _share(trial)
+    tasks = [trial.submit() for _ in range(6)]
+    await server.wait(lambda: len(server.issued) == 6 and all(r["accepted"] for r in server.status()["requests"]))
+    assert server.status()["parallelSubmitted"] == 6
+    before = len(server.observations)
+    if not same_task:
+        server.rows[7].update(id_task=707)
+    server.finish[7].set()
+    await server.wait(lambda: server.status()["parallelSubmitted"] == 5 and len(server.observations) > before)
+    if same_task:
+        await server.wait(lambda: server.returned)
+        assert server.returned == [{7}]
+        server.foreground_slots.add(7)
+        server.rows[7].update(is_processing=True, id_task=707)
+    else:
+        await asyncio.sleep(.1)
+        assert not server.returned
+    for slot in server.issued[1:]:
+        server.finish[slot].set()
+    assert await asyncio.gather(*tasks) == list("765432")
+    assert not server.abandoned and not server.vision.unreleased
+
+
 async def test_shared_wave_rejects_a_busy_slot_without_a_foreground_grant(trial):
     server = _share(trial)
     server.rows[2]["is_processing"] = True
@@ -271,7 +468,7 @@ async def test_shared_native_wait_does_not_disable_hard_stops(trial, monkeypatch
 
 
 @pytest.mark.parametrize("deferred", [1, 2])
-async def test_shared_deferral_holds_new_dispatch_only_for_a_pending_foreground_grant(trial, deferred):
+async def test_shared_native_deferral_releases_tail_and_preserves_attributed_work(trial, deferred):
     server = _share(trial)
     server.prefill[7] = asyncio.Event()
     tasks = [trial.submit() for _ in range(6)]
@@ -279,20 +476,17 @@ async def test_shared_deferral_holds_new_dispatch_only_for_a_pending_foreground_
     # The gateway has assigned slots zero and one, only zero is awaiting admission.
     server.rows[0]["is_processing"] = False
     server.deferred = deferred
-    count = len(server.observations)
     server.prefill[7].set()
-    if deferred == 2:
-        assert all(isinstance(r, _Pause) for r in await asyncio.gather(*tasks, return_exceptions=True))
-        assert server.issued == server.ended == [7] and not server.vision.unreleased
-        return
-    await server.wait(lambda: len(server.observations) > count + 2)
+    await server.wait(lambda: server.returned)
+    assert server.returned == [{2, 3, 4, 5, 6}]
     assert server.issued == [7] and not server.ended
     server.rows[0].update(is_processing=True, id_task=709)
     server.deferred = 0
-    await server.wait(lambda: len(server.issued) == 6)
-    for slot in server.issued:
-        server.finish[slot].set()
-    assert await asyncio.gather(*tasks) == list("765432")
+    server.finish[7].set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert results[0] == "7" and all(isinstance(r, _Pause) for r in results[1:])
+    await server.wait(lambda: server.ended == [7])
+    assert server.issued == server.ended == [7] and not server.vision.unreleased
 
 
 async def test_shared_image_still_requires_output_before_the_next_prefill(trial):

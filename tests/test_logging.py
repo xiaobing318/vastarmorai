@@ -447,6 +447,55 @@ def _make_supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Supervi
     return Supervisor(config)
 
 
+@pytest.mark.parametrize("failure", [None, "llama", "embedding"])
+@pytest.mark.parametrize("smt", [1, 2])
+def test_model_cpu_policy_is_confined_to_the_two_children(tmp_path, monkeypatch, failure, smt):
+    from vastarmorai_service_manager import model_cpu, resource_capability
+
+    supervisor = _make_supervisor(tmp_path, monkeypatch)
+    supervisor.directory.mkdir(parents=True)
+    monkeypatch.setattr(supervisor, "checkpoint", lambda: None)
+    monkeypatch.setattr(supervisor, "persist", lambda **_: None)
+    monkeypatch.setattr(resource_capability, "allow_at_launch", lambda _: True)
+    monkeypatch.delenv("HSA_OVERRIDE_CPU_AFFINITY_DEBUG", raising=False)
+    cores = tuple(tuple(range(i * smt, (i + 1) * smt)) for i in range(24))
+    policy = model_cpu.Partition(cores[:12], cores[12:19])
+    supervisor.cpu_partition = policy
+    calls = []
+
+    def spawn(args, *, name, env, cpus, **_):
+        calls.append((name, args, env.get("HSA_OVERRIDE_CPU_AFFINITY_DEBUG"), cpus))
+        if cpus and name == failure:
+            raise processes.AffinityUnavailable("unavailable")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(processes, "spawn_owned", spawn)
+    try:
+        command = ["llama-server"]
+        supervisor.spawn("llama", command, tmp_path)
+        assert calls[0] == ("llama", ["llama-server", "--threads", "12"], "0", policy.cpus("llama"))
+        if failure == "llama":
+            assert calls[1] == ("llama", command, None, ())
+            assert supervisor.cpu_partition is None
+        supervisor.spawn("gateway", ["gateway"], tmp_path)
+        assert calls[-1] == ("gateway", ["gateway"], None, ())
+        cache = supervisor.directory / "embedding-cache"
+        cache.mkdir()
+        if failure == "embedding":
+            with pytest.raises(processes.AffinityUnavailable):
+                supervisor.spawn("embedding", command, tmp_path, embedding_cache=cache)
+        else:
+            supervisor.spawn("embedding", command, tmp_path, embedding_cache=cache)
+        assert calls[-1] == (("embedding", command, None, ()) if failure == "llama" else
+                             ("embedding", ["llama-server", "--threads", "7"], "0", policy.cpus("embedding")))
+        assert command == ["llama-server"] and "HSA_OVERRIDE_CPU_AFFINITY_DEBUG" not in os.environ
+    finally:
+        for job in supervisor.jobs.values():
+            job.close()
+        for logger in supervisor.loggers.values():
+            close_logger(logger)
+
+
 @pytest.mark.parametrize("level", ["INFO", "WARNING", "ERROR"])
 def test_supervisor_masks_llama_api_keys_and_preserves_child_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str,

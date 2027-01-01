@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Annotated, Any, Callable
 
 import anyio
+import psutil
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings as FastMCPSettings
 from mcp.server.lowlevel.helper_types import ReadResourceContents
@@ -32,6 +33,7 @@ from .contract import KnowledgeResponse, SearchResponse
 from .database_index import DatabaseIndex, KnowledgeRevisionChanged
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
 from .query_batch import QueryBatches
+from .records import _SemanticBudget
 from .support import OFFICIAL_PRIORITY, WEB_FALLBACK
 
 
@@ -303,6 +305,8 @@ class _ConfiguredFastMCP(FastMCP):
         self._database_index = database_index
         self.search_limiter = anyio.CapacityLimiter(database_index.search_parallel if database_index else 4)
         self.query_batches = QueryBatches(database_index.settings) if database_index else None
+        process = psutil.Process()
+        self.process_identity = process.pid, process.create_time()
 
     async def read_resource(self, uri: AnyUrl | str) -> list[ReadResourceContents]:
         # Keep private references out of resource listings and SDK template logs.
@@ -484,7 +488,10 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
     # rescan standalone document trees just to sample in-flight tools.
     @mcp.custom_route(config.server.health_path + "/activity", methods=["GET"], include_in_schema=False)
     async def tool_activity(_: Request) -> JSONResponse:
-        return JSONResponse(activity.snapshot(), headers={"Cache-Control": "no-store"})
+        snapshot = activity.snapshot()
+        if isinstance(index, DatabaseIndex):
+            snapshot["officialIndex"] = index.vector_token()
+        return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route(config.server.health_path, methods=["GET"], include_in_schema=False)
     async def health(_: Request) -> JSONResponse:
@@ -591,6 +598,7 @@ def _register_tool(
 
     async def search(query: str = "", limit: int | None = None) -> CallToolResult:
         started_ns, sequence = activity.enter()
+        unfinished = []
         try:
             if not isinstance(index, DatabaseIndex):
                 return await run_search(query, limit)
@@ -603,12 +611,17 @@ def _register_tool(
                 except Exception:
                     raise ValueError("无法核验资料版本，请稍后重新查询") from None
 
+            # Convert the outer cancellation clock once. A revision retry shares the same budget.
+            outer = time.monotonic() + max(0.0, anyio.current_effective_deadline() - anyio.current_time())
+            budget = _SemanticBudget(0.450 if knowledge else 0.250, outer=outer)
             head = await current_head()
             for attempt in range(2):
                 preview = not attempt and query.strip() and knowledge_verify.configured()
                 capture = preview_candidates.capture() if preview else nullcontext()
                 try:
-                    with capture as candidates, semantic_activity.capture(activity, mcp.query_batches) as trace:
+                    with (capture as candidates,
+                          semantic_activity.capture(activity, mcp.query_batches, budget=budget) as trace):
+                        unfinished.append(trace)
                         response = await run_search(query, limit)
                 except KnowledgeRevisionChanged:
                     # The index detected the cutover before the final response check.
@@ -635,12 +648,19 @@ def _register_tool(
                         and result.get("materialsEpoch") == current.epoch):
                     rows = result.get("results", [])
                     _log_event("mcp_semantic", tool=name, activitySequence=sequence, startedNs=started_ns,
+                               mcpPid=mcp.process_identity[0], mcpStarted=mcp.process_identity[1],
                                endedNs=time.monotonic_ns(), resultCount=len(rows), **trace.report(rows))
+                    unfinished.pop()
                     return response
                 head = current
             raise ValueError("资料已变化，请重新查询")
         finally:
             activity.leave()
+            for discarded in unfinished:
+                if discarded.calls:
+                    _log_event("mcp_semantic_discarded", tool=name, activitySequence=sequence, startedNs=started_ns,
+                               mcpPid=mcp.process_identity[0], mcpStarted=mcp.process_identity[1],
+                               endedNs=time.monotonic_ns(), calls=discarded.calls)
             # The last worker (including a final version check) shields cancellation.
             # Deliver it before the SDK tries to reply again and drops the session.
             await anyio.lowlevel.checkpoint_if_cancelled()

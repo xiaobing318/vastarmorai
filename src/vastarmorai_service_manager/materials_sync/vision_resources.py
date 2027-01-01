@@ -78,6 +78,61 @@ class Sample:
     cpu_cores: float
     cpu_free: float
     worker: WorkerUsage | None = None
+    worker_cores: float = 0.0
+    pool_cores: int = 0
+    pool_free: float = 0.0
+
+    def pool_room(self, cost: float, *, idle_singleton=False, accounted=0.0) -> bool:
+        # The extra core for system work is reserved in the host budget.
+        # No other model may lend this pool cores outside its verified mask.
+        return (not self.pool_cores
+                or self.pool_free >= 1 and self.pool_free + min(cost, accounted) >= max(1, cost)
+                or idle_singleton and self.pool_free >= .75 * self.pool_cores)
+
+
+def cpu_room(sample: Sample, cost: float, *, idle_singleton=False, accounted=0.0, pool_accounted=0.0,
+             pool_cost=None) -> bool:
+    """Retain one core. A logical-thread peak can exceed the physical core count.
+
+    Only a single idle retry may use the live headroom in that case. Every
+    concurrent or shared grant must still fit the full estimate.
+    """
+    return (sample.pool_room(cost if pool_cost is None else pool_cost,
+                             idle_singleton=idle_singleton, accounted=pool_accounted)
+            and (sample.cpu_free >= 1 and sample.cpu_free + min(cost, accounted) >= 1 + max(1, cost)
+                 or idle_singleton and sample.cpu_free >= max(2, .75 * sample.cpu_cores)))
+
+
+class WorkerPeak:
+    """Measure the resident process only. The host's free counters include unrelated jobs."""
+
+    def __init__(self, sample: Sample):
+        self.sample = self.previous = sample
+        self.vram = [0] * len(sample.vram_free)
+        self.ram = 0
+        self.cpu = 0.0
+        self.pool_accounted = 0.0
+        self._active_sample = None
+
+    def account_pool(self, sample: Sample | None, active: bool):
+        """Only a continuous background interval on this batch can explain local CPU use."""
+        previous = self._active_sample
+        self.pool_accounted = 0.0
+        self._active_sample = sample if active and sample and sample.pool_cores and sample.worker else None
+        if (previous and self._active_sample and previous is self.previous
+                and 0 < sample.sampled_ns - previous.sampled_ns < 1_000_000_000):
+            self.pool_accounted = min(sample.worker_cores, sample.pool_cores - sample.pool_free)
+
+    def observe_worker(self, sample: Sample) -> None:
+        before, latest = getattr(self.sample, "worker", None), getattr(sample, "worker", None)
+        if before and latest:
+            self.vram = [max(peak, now - initial) for peak, initial, now in
+                         zip(self.vram, before.vram, latest.vram, strict=True)]
+            self.ram = max(self.ram, latest.rss - before.rss)
+            elapsed = (sample.sampled_ns - self.previous.sampled_ns) / 1e9
+            if elapsed > 0 and self.previous.worker:
+                self.cpu = max(self.cpu, (latest.cpu_seconds - self.previous.worker.cpu_seconds) / elapsed)
+        self.previous = sample
 
 
 class PeakCost:
@@ -87,8 +142,9 @@ class PeakCost:
         self.vram = ()
         self.ram = self.cpu = 0
         self._shared = {} if shared_pool else None
+        self._sampled_widths = set()
 
-    def observe(self, width: int, vram: list[int], ram: int, cpu: float) -> None:
+    def observe(self, width: int, vram: list[int], ram: int, cpu: float, *, completed=True) -> None:
         # A short batch may finish between samples. Never lower a measured
         # peak or discard the floor because a particular delta was zero.
         previous = self.vram or (0,) * len(vram)
@@ -98,6 +154,10 @@ class PeakCost:
         if self._shared is not None:
             old_ram, old_cpu = self._shared.get(width, (0, 0))
             self._shared[width] = max(ram, old_ram), max(cpu, old_cpu)
+            # Failed waves can raise a peak. Only a completed wave with a
+            # positive worker delta can remove the reserve for untested lanes.
+            if completed and cpu > 0:
+                self._sampled_widths.add(width)
 
     def estimate(self, width: int, cards: int) -> dict:
         vram = [max(64 * _MIB, (v * 5 + 3) // 4) * width for v in self.vram or (0,) * cards]
@@ -114,6 +174,24 @@ class PeakCost:
                         cpu=max(1.0, cpu) + cpu_step * (width - 1))
         return dict(vram=vram, ram=max(256 * _MIB, (self.ram * 5 + 3) // 4) * width,
                     cpu=max(1.0, self.cpu * 1.25) * width)
+
+    def pool_cpu(self, width: int) -> float:
+        """Bound a shared thread pool by measured total peaks, including narrower batches."""
+        if not self._shared:
+            return float(width)
+        # Use the next measured width to fill sampling gaps. Beyond the
+        # largest measured batch, reserve an extra core per untested lane.
+        largest = max(self._sampled_widths, default=1)
+        bound = min((n for n in self._sampled_widths if n >= width), default=width)
+        peak = max((cpu for n, (_, cpu) in self._shared.items() if n <= bound), default=0)
+        return max(float(width), peak + max(0, width - largest))
+
+    def batch_estimate(self, width: int, cards: int) -> dict:
+        """An embedding array shares one prefill pool, even without a singleton sample."""
+        cost = self.estimate(width, cards)
+        if self._shared:
+            cost["cpu"] = self.pool_cpu(width)
+        return cost
 
 
 def hip_probe() -> int:
@@ -531,9 +609,10 @@ def _memory(bus: str, total: int) -> int:
 class Sampler:
     """One owner polls every 250 ms. CPU deltas belong to this instance, never to a thread pool."""
 
-    def __init__(self, profile: Profile, worker: tuple[int, int, float] | None = None):
+    def __init__(self, profile: Profile, worker: tuple[int, int, float] | None = None, *, cpus=()):
         self.profile = profile
         self.worker = worker
+        self.cpus = frozenset(cpus)
         self._previous = None
 
     def _usage(self):
@@ -544,11 +623,29 @@ class Sampler:
             process = psutil.Process(pid)
             if process.create_time() != created:
                 raise DeviceChanged("推理进程已变化")
+            if self.cpus:
+                if os.sched_getaffinity(pid) != self.cpus:
+                    raise DeviceChanged("模型 CPU 分配已变化")
+                for thread in process.threads():
+                    try:
+                        if not os.sched_getaffinity(thread.id) <= self.cpus:
+                            raise DeviceChanged("模型线程已超出分配范围")
+                    except ProcessLookupError:
+                        continue
             with process.oneshot():
                 cpu = process.cpu_times()
                 rss = process.memory_info().rss
-            # allocation rechecks process identity on both sides of the KFD read.
-            return WorkerUsage(allocation(self.worker, self.profile.pci), rss, cpu.user + cpu.system)
+            if self.profile.pci:
+                # allocation rechecks process identity on both sides of the KFD read.
+                vram = allocation(self.worker, self.profile.pci)
+            else:
+                # A CPU-only embedding worker has no KFD allocation to verify.
+                if not vision_model.alive(self.worker):
+                    raise DeviceChanged("推理进程已变化")
+                vram = ()
+            return WorkerUsage(vram, rss, cpu.user + cpu.system)
+        except DeviceChanged:
+            raise
         except (psutil.Error, OSError, ValueError) as exc:
             raise DeviceChanged("无法核实推理进程资源计数") from exc
 
@@ -567,23 +664,38 @@ class Sampler:
             times = psutil.cpu_times(percpu=True)
             affinity = os.sched_getaffinity(0)
             groups = [g for g in _siblings(len(times)) if not affinity.isdisjoint(g)]
+            local = [i for i, group in enumerate(groups) if self.cpus.issuperset(group)]
+            if self.cpus and (quotas or not self.cpus <= affinity
+                              or sum(len(groups[i]) for i in local) != len(self.cpus)
+                              or any(len(groups[i]) not in (1, 2) for i in local)):
+                raise DeviceChanged("可用核心或 CPU 配额发生变化")
             if not groups or max(affinity) >= len(times) or ram < 0:
                 raise ValueError("无法核对可用物理核和主存")
             # user includes guest on Linux. Count IO wait and steal time as unavailable.
             busy = tuple(t.user + t.system + t.nice + t.irq + t.softirq + t.steal + t.iowait for t in times)
             capacity = min([float(len(groups)), *(q for q, _ in quotas.values())])
-            free = 0.0
+            free = charged = pool_free = 0.0
+            usage = self._usage()
             if previous is not None:
-                stamp, old_busy, old_quotas = previous
+                stamp, old_busy, old_quotas, old_usage = previous
                 elapsed = (now - stamp) / 1e9
                 if (0 < elapsed <= 1 and len(busy) == len(old_busy) and quotas.keys() == old_quotas.keys()
                         and all(used >= old_quotas[g][1] for g, (_, used) in quotas.items())):
-                    free = sum(max(0.0, 1 - sum(max(0.0, busy[i] - old_busy[i]) for i in group) / elapsed)
-                               for group in groups)
+                    loads = [sum(max(0.0, busy[i] - old_busy[i]) for i in group) / elapsed for group in groups]
+                    free = sum(max(0.0, 1 - load) for load in loads)
+                    pool_free = sum(max(0.0, 1 - loads[i]) for i in local)
+                    if usage and old_usage and not quotas and len(groups) == len(_siblings(len(times))):
+                        # Only the part of this worker's CPU time already charged
+                        # to a physical core can be reused by the next batch.
+                        # Attribute all ambiguous SMT overlap to this worker.
+                        logical = (usage.cpu_seconds - old_usage.cpu_seconds) / elapsed
+                        overlap = sum(max(0.0, load - 1) for load in loads)
+                        charged = min(capacity - free, max(0.0, logical - overlap))
+                        if local:
+                            charged = min(charged, len(local) - pool_free)
                     for group, (quota, used) in quotas.items():
                         free = min(free, max(0.0, quota - (used - old_quotas[group][1]) / (elapsed * 1e6)))
-            usage = self._usage()
-            self._previous = now, busy, quotas
-            return Sample(now, vram, ram, capacity, free, usage)
+            self._previous = now, busy, quotas, usage
+            return Sample(now, vram, ram, capacity, free, usage, charged, len(local), pool_free)
         except (OSError, psutil.Error, UnicodeError) as exc:
             raise ValueError("读取主机或显卡资源失败") from exc

@@ -336,6 +336,33 @@ def startup_handoff(options: dict[str, Any]) -> Iterator[None]:
             _winapi.CloseHandle(inherited)
 
 
+class AffinityUnavailable(OSError):
+    """The Linux launcher could not apply the intended CPU set before exec."""
+
+
+def _start_child(argv, cpus, **options):
+    if not cpus:
+        return subprocess.Popen(argv, **options)
+
+    # Linux inherits the creating thread's mask. Use a disposable thread so the
+    # supervisor, pipe readers and subsequent launches retain their original mask.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def start():
+        try:
+            if not set(cpus) <= os.sched_getaffinity(0):
+                raise OSError("启动线程的可用 CPU 已变化")
+            os.sched_setaffinity(0, cpus)
+            if os.sched_getaffinity(0) != set(cpus):
+                raise OSError("未获得完整的模型 CPU 分配")
+        except OSError as exc:
+            raise AffinityUnavailable(str(exc)) from exc
+        return subprocess.Popen(argv, **options)
+
+    with ThreadPoolExecutor(1, thread_name_prefix="model-launch") as launcher:
+        return launcher.submit(start).result()
+
+
 def spawn_owned(
     argv: list[str],
     *,
@@ -345,6 +372,7 @@ def spawn_owned(
     on_created: Callable[[dict[str, Any]], None],
     on_output: Callable[[str, str], None],
     env: dict[str, str] | None = None,
+    cpus: tuple[int, ...] = (),
 ) -> ManagedProcess:
     options: dict[str, Any] = {}
     if os.name == "nt":
@@ -355,8 +383,8 @@ def spawn_owned(
     ownership_token = uuid.uuid4().hex
     child_environment["VASTARMORAI_PROCESS_TOKEN"] = ownership_token
     with startup_handoff(options) if name not in {"llama", "embedding"} else nullcontext():
-        child = subprocess.Popen(
-            argv, cwd=cwd, env=child_environment, stdin=subprocess.DEVNULL,
+        child = _start_child(
+            argv, cpus, cwd=cwd, env=child_environment, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **options,
         )
     # Retain group ownership even if the leader exits before identity is read.

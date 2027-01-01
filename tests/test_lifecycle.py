@@ -29,6 +29,24 @@ from tests.frozen_smoke import deployment_ports, fake_process_kinds, install_pos
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux CPU affinity")
+def test_model_launch_inherits_mask_without_changing_parent(monkeypatch):
+    available = os.sched_getaffinity(0)
+    cpu = min(available)
+    command = [sys.executable, "-B", "-c", "import os; print(*sorted(os.sched_getaffinity(0)))"]
+    with processes._start_child(command, (cpu,), stdout=subprocess.PIPE) as child:
+        try:
+            assert child.communicate(timeout=10)[0].strip() == str(cpu).encode()
+        finally:
+            if child.poll() is None:
+                child.kill()
+    assert os.sched_getaffinity(0) == available
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unverified child launched"))
+    with pytest.raises(processes.AffinityUnavailable):
+        processes._start_child(command, (max(available) + 1,))
+    assert os.sched_getaffinity(0) == available
+
+
 @pytest.mark.parametrize("pids,expected", [
     ([None, 42], "owned"), ([None, None, None], "foreign"), ([43], "foreign"), ([None, 43], "foreign"),
 ])

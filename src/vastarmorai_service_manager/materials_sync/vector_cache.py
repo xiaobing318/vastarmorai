@@ -1,7 +1,7 @@
 """Only the supervisor writes the local, resumable materials vector cache."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
 import os
 from pathlib import Path
@@ -200,12 +200,21 @@ def _transaction(path: Path, target: store.Manifest, generation: str) -> Iterato
         yield db
 
 
-def put(path: Path, target: store.Manifest, generation: str, key: str, vector: retrieval.Vector) -> None:
-    if key not in target.prompts:
-        raise ValueError("无效的向量分块")
-    value = store.encode(vector, target.dimensions)
+def put_many(path: Path, target: store.Manifest, generation: str,
+             rows: Iterable[tuple[str, retrieval.Vector]]) -> None:
+    """Validate an entire inference response before taking the short write lock."""
+    encoded = []
+    for key, vector in rows:
+        if key not in target.prompts:
+            raise ValueError("无效的向量分块")
+        value = store.encode(vector, target.dimensions)
+        encoded.append((key, value, store.checksum(target.model, key, value)))
     with _transaction(path, target, generation) as db:
-        db.execute("INSERT INTO vectors VALUES(?,?,?)", (key, value, store.checksum(target.model, key, value)))
+        db.executemany("INSERT INTO vectors VALUES(?,?,?)", encoded)
+
+
+def put(path: Path, target: store.Manifest, generation: str, key: str, vector: retrieval.Vector) -> None:
+    put_many(path, target, generation, ((key, vector),))
 
 
 def finish(path: Path, target: store.Manifest, generation: str) -> store.Stamp:

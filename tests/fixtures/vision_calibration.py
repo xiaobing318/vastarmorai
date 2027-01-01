@@ -18,12 +18,13 @@ def sample(width, prefill=False):
     count = 1 if prefill else 20
     groups = [["understand"] * width for _ in range(count)]
     start = 100 * width + (50 if prefill else 0)
-    row = dict(runId="sample-run", workerPid=123, workerStarted=100.5, model="SmartXH", width=width,
-               prefill=prefill, early=False, generation=0, slots=8, foreground=6,
+    row = dict(runId="sample-run", routerPid=100, workerPid=123, workerPort=19000, workerStarted=100.5,
+               model="SmartXH", width=width,
+               prefill=prefill, early=False, generation=0, slots=8, foreground=8,
                waves=list(range(start, start + count)), purposesByWave=groups,
                calibrationByWave=[[BINDING] * width for _ in range(count)],
                purposes=sorted(set(sum(groups, []))), resumed=0, unreleased=0,
-               retained=[width] * count, completed=[width] * count, queued=[max(0, width - 2)] * count,
+               retained=[width] * count, completed=[width] * count, queued=[width] * count,
                backgroundLimit=[0] * count, excessDispatches=[0] * count,
                gatewayWaitMs=[12] * count, nativeAdmissionMs=[15] * count,
                baseline=[], preempting=[400] * count)

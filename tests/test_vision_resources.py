@@ -297,6 +297,45 @@ def test_sampling_applies_parent_and_child_bounds_even_when_affinity_hides_smt_l
     assert host.sampler.sample().cpu_free == pytest.approx(0.8)
 
 
+def test_worker_mask_counts_both_siblings_separately_from_host_room(host, monkeypatch):
+    allowed = {0, 1, 2, 3}
+    monkeypatch.setattr(resources.os, "sched_getaffinity", lambda pid: allowed, raising=False)
+    sampler = resources.Sampler(host.sampler.profile, cpus=(0, 2))
+    first = sampler.sample()
+    assert first.pool_cores == 1 and not first.pool_free
+    host.ticks[0].user += .125
+    host.ticks[2].user += .125
+    hot = sampler.sample()
+    assert hot.cpu_free == 1 and not hot.pool_free and not hot.pool_room(1)
+    host.ticks[1].user += .25
+    idle = sampler.sample()
+    assert idle.pool_free == idle.cpu_free == 1 and idle.pool_room(1)
+    assert not resources.cpu_room(idle, 1)
+    allowed.remove(2)
+    with pytest.raises(resources.DeviceChanged):
+        sampler.sample()
+
+
+def test_mixed_smt_masks_count_each_complete_physical_core_once(host, monkeypatch):
+    monkeypatch.setattr(resources.os, "sched_getaffinity", lambda _: set(range(4)), raising=False)
+    for i, key in enumerate(("0,2", "1", "0,2", "3")):
+        _put(resources._CPU / f"cpu{i}/topology/thread_siblings_list", key)
+    sampler = resources.Sampler(host.sampler.profile, cpus=(0, 1, 2))
+    assert sampler.sample().pool_cores == 2
+    assert sampler.sample().pool_free == 2
+    with pytest.raises(resources.DeviceChanged):
+        resources.Sampler(host.sampler.profile, cpus=(0, 1)).sample()
+
+
+@pytest.mark.parametrize("cores", [1, 2, 3, 7, 12])
+def test_small_idle_pool_can_attempt_one_job_but_cannot_overcommit(cores):
+    sample = resources.Sample(1, (), 0, 8, 7, pool_cores=cores, pool_free=.75 * cores)
+    assert sample.pool_room(cores + 1, idle_singleton=True)
+    assert not sample.pool_room(cores + 1)
+    assert not resources.Sample(1, (), 0, 8, 7, pool_cores=cores,
+                                pool_free=.75 * cores - .01).pool_room(cores + 1, idle_singleton=True)
+
+
 def test_namespace_root_may_be_a_limited_cgroup(host):
     root = resources._CGROUP
     _put(resources._MEMBERSHIP, "0::/")
@@ -360,3 +399,18 @@ def test_probe_bounded_cancelled_and_private(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="超时"):
         resources._run(slow, lambda: False)
     assert time.monotonic() - start < 3 and not list(tmp_path.iterdir())
+
+
+def test_only_worker_load_already_counted_by_physical_cores_is_reusable(host, monkeypatch):
+    usage = iter([0, .4, .5])
+    monkeypatch.setattr(host.sampler, "_usage", lambda: resources.WorkerUsage((), 0, next(usage)))
+    assert host.sampler.sample().worker_cores == 0
+    host.ticks[0].user += .25
+    host.ticks[2].user += .20
+    host.ticks[1].user += .10
+    snapshot = host.sampler.sample()
+    assert snapshot.cpu_free == pytest.approx(.6)
+    assert snapshot.worker_cores == pytest.approx(.8)  # 1.6 logical cores minus .8 SMT overlap.
+    _put(host.child / "cpu.max", "100000 100000")
+    _put(host.child / "cpu.stat", "usage_usec 500000")
+    assert host.sampler.sample().worker_cores == 0

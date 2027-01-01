@@ -34,6 +34,7 @@ from .reasoning_policy import compatible
 from .summary_isolation import require_evidence, usable
 from .summary_policy import EmptyMaterial, MAX_ATTEMPTS, MissingSummary
 from .vision import _Pause, _Unreleased
+from .vision_dispatch import preparation_width, producer_tasks
 from .vision_model import InvalidImage
 
 
@@ -964,6 +965,12 @@ class KnowledgeWorker:
                 raise _Pause
             # Local staging and safety decisions do not require a model slot.
             width = 1
+        elif job["action"] == "enrich" and not job.get("retryReading") and not job.get("replacement"):
+            # A full first wave can earn another lane. Re-read its width before
+            # preparing the next one instead of stranding a second short wave.
+            # Keep the larger window for independent uploads and at the cap.
+            if len(job["items"]) - len(job["ready"]) < width or width >= self.vision.capacity.limit:
+                width = preparation_width(width)
 
         async def read(owner, index, history):
             # An attempt belongs to this original, never the current position of another task.
@@ -998,7 +1005,7 @@ class KnowledgeWorker:
                 if not self._check(owner):
                     self._unrecorded[owner["id"]] = owner, [self._error(owner, indices[0], exc)]
                 return
-            tasks = [asyncio.create_task(read(owner, i, history)) for i in indices]
+            tasks = producer_tasks(read(owner, i, history) for i in indices)
             try:
                 outcomes = await asyncio.gather(*tasks)
                 return next((r for r in outcomes if isinstance(r, _Pause)), None)
@@ -1022,7 +1029,7 @@ class KnowledgeWorker:
             groups = {}
             for owner, index in await _cpu(pool, self.queue.readings, job, width, self._cooling):
                 groups.setdefault(owner["id"], (owner, []))[1].append(index)
-            tasks = [asyncio.create_task(process(*group)) for group in groups.values()]
+            tasks = producer_tasks(process(*group) for group in groups.values())
             try:
                 interruptions = await asyncio.gather(*tasks)
             finally:

@@ -9,7 +9,7 @@
 | 预设                                                 | 用途与主模型精度                         | 共享上下文（token） | 推测解码与每轮草稿上限 |
 | ---------------------------------------------------- | ---------------------------------------- | ------------------: | ---------------------- |
 | [SmartXH.ini](SmartXH.ini)                           | Qwen4-35B-A3B 图文对话，UD-Q6_K_XL       |              524288 | 内置 MTP，1            |
-| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)                   | 图文对话，UD-Q8_K_XL                     |              131072 | 内置 MTP，3            |
+| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)                   | 图文对话，UD-Q8_K_XL                     |              262144 | 内置 MTP，3            |
 | [Qwen4-35B-A3B.ini](Qwen4-35B-A3B.ini)               | 长上下文图文对话，UD-Q6_K_XL             |              524288 | 内置 MTP，1            |
 | [Ornith-1.5-35B-A3B.ini](Ornith-1.5-35B-A3B.ini)     | 图文对话，Q6_K                           |              262144 | 内置 MTP，1            |
 | [Ornith-1.5-122B.ini](Ornith-1.5-122B.ini)           | 图文对话，UD-Q4_K_XL                     |              262144 | 内置 MTP，3            |
@@ -25,6 +25,8 @@
 **主模型显存预留**　九款主模型均使用 `n-gpu-layers = auto`、`fit = on`、`split-mode = layer` 和 `fit-target = 2048`。llama.cpp 保持预设的上下文，优先将主模型的全部可卸载层放到 GPU。容量不足时可将部分层留在 CPU，增加系统内存占用，生成速度可能下降。
 
 在主模型 INI 中按 MiB 设置每卡预留目标，重启后嵌入服务沿用同一目标。`fit-target = 3072` 表示每张可见卡预留 3 GiB。双卡也可设为 `fit-target = 2048,3072`，按可见设备顺序分别预留 2 GiB 和 3 GiB。投影、桌面和运行时缓冲会影响实际余量。若主模型单独运行时余量已不足，程序保留聊天服务，嵌入回退 CPU。参见[双卡检查与复测方法](../docs/development.md#受管嵌入服务)。
+
+**CPU 核心与推理线程**　`llamaServer.partitionCpu` 是 `vastarmorai.json` 的可选布尔字段，省略时为 `true`。符合[自动分配条件](../docs/development.md#受管模型的-cpu-分配)时，主模型和嵌入模型分别按物理核数的 50% 和 30% 向下取整，各至少分配 1 核。每个模型的推理线程数等于分配的物理核数，同一核的逻辑处理器始终一起分配。设为 `false`，或手动指定线程数、CPU 绑定或外部配置时，程序保留原设置。调整配置后重启整套服务。`parallel` 仍表示模型的槽位数。
 
 **Qwen3.8-27B**　将单文件主模型 `Qwen3.8-27B-UD-Q8_K_XL.gguf` 和视觉投影 `mmproj-F16.gguf` 放入 `TransformerModels/Qwen3.8-27B/`。选择这款聊天模型时，将 `llamaServer.modelsPreset` 设为 `./configure/Qwen3.8-27B.ini`。
 

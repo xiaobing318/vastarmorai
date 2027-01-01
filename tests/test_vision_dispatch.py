@@ -12,6 +12,7 @@ from tests.fixtures.vision import dispatch
 from vastarmorai_service_manager.materials_sync import reviews, vision_model as model, vision_wave as wave
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 from vastarmorai_service_manager.materials_sync.vision import _Pause, _Unreleased
+from vastarmorai_service_manager.materials_sync.vision_dispatch import producer_tasks
 
 
 def _start(state, *lengths, offset=0, mixed=False):
@@ -28,6 +29,43 @@ async def test_four_mixed_inputs_keep_their_own_outputs(dispatch):
     tasks = _start(dispatch, 5, 6000, 30, 4200, mixed=True)
     assert await asyncio.gather(*tasks) == [f"result-{i}" for i in range(4)]
     assert dispatch.waves == [[0, 2], [1, 3]]
+
+
+async def test_nested_readers_close_partial_waves_when_every_producer_is_waiting_or_done(dispatch, caplog):
+    caplog.set_level("DEBUG", logger="test-vision")
+    runtime = dispatch.vision
+    preparing = asyncio.Event()
+    wait = runtime.dispatch.arrived.wait
+
+    async def waiting():
+        preparing.set()
+        return await wait()
+
+    runtime.dispatch.arrived.wait = waiting
+
+    async def page(index):
+        request = partial(model.deep_complete, prompt="page", image=None)
+        request.purpose = "verify" if index else "understand"
+        request.tag = index
+        return await runtime.generate(dispatch.probe, request, lambda: False)
+
+    async def document():
+        return await asyncio.gather(*producer_tasks(page(i) for i in range(2)))
+
+    async def local():
+        # A document may finish from its checkpoint and never submit a request.
+        await preparing.wait()
+
+    async with asyncio.timeout(3):
+        results = await asyncio.gather(*producer_tasks([document(), local()]))
+    assert results == [["result-0", "result-1"], None]
+    assert dispatch.waves == [[0], [1]]
+    selections = [line for line in caplog.messages if line.startswith("materials-vision selection ")]
+    assert len(selections) == 2 and all("reason=ready" in line for line in selections)
+    assert "candidates=2 compatible=1 preparedWidth=4 selected=1" in selections[0]
+    assert "candidates=1 compatible=1 preparedWidth=4 selected=1" in selections[1]
+    status = runtime.snapshot()["visionProgress"]
+    assert (status["candidates"], status["compatible"], status["preparedWidth"]) == (1, 1, 4)
 
 
 async def test_slot_count_changed_since_prepare_rejects_dispatch(dispatch):
@@ -442,6 +480,14 @@ async def test_ocr_commits_admitted_results_after_foreground_fills_the_pool(disp
 
 async def test_partial_trim_keeps_withdrawn_tickets_for_next_wave(dispatch, monkeypatch):
     run = wave.run
+    end = dispatch.vision.capacity.end
+    settled = []
+
+    def observe(success, **kwargs):
+        settled.append((success, kwargs))
+        end(success, **kwargs)
+
+    monkeypatch.setattr(dispatch.vision.capacity, "end", observe)
 
     async def partial_trim(*args, **kwargs):
         values = await run(*args, **kwargs)
@@ -453,6 +499,7 @@ async def test_partial_trim_keeps_withdrawn_tickets_for_next_wave(dispatch, monk
     monkeypatch.setattr(wave, "run", partial_trim)
     assert await asyncio.gather(*_start(dispatch, 1, 2, 3, 4)) == [f"result-{i}" for i in range(4)]
     assert dispatch.waves == [[0, 1, 2, 3], [2, 3]]
+    assert settled == [(False, {"deferred": True}), (True, {})]
 
 
 @pytest.mark.parametrize("outcome", [EmptyMaterial, MissingSummary, model.InvalidImage])

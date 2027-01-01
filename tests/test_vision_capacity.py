@@ -50,7 +50,8 @@ def resident(vision, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [dict(vram_free=(730*M, 2048*M)), dict(vram_free=(2048*M, 730*M)),
-                                 dict(ram_free=3000*M), dict(cpu_free=1.9)])
+                                 dict(ram_free=3000*M), dict(cpu_free=1.9),
+                                 dict(pool_cores=12, pool_free=1.9)])
 def test_highest_supported_width_and_pressure_recovery(tmp_path, bad):
     control = runtime(tmp_path)
     progress = control.vision._progress
@@ -143,6 +144,7 @@ def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
     control.root = tmp_path
     identities = {"text": "source", "visual": "model", "transcription": "temporary"}
     key = capacity._binding(control.profile, identities)
+    assert key != capacity._binding(control.profile, identities, cpu=("partition", 12, 7))
     assert key == capacity._binding(control.profile, dict(identities, transcription="other"))
     assert key != capacity._binding(control.profile, dict(identities, visual="new"))
     assert key != capacity._binding(replace(control.profile, fingerprint="other"), identities)
@@ -445,6 +447,7 @@ async def test_serial_profile_keeps_known_kv_limit(tmp_path, monkeypatch, parall
     assert "等待" not in vision.snapshot()["visionProgress"]["parallelReason"]
     assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "unsupported"
     assert control.guard(rows, [20000])
+    control.end(True)
     assert control.exceeds_empty_pool(rows, 524288)
     assert not control.begin(rows, [524288])
     assert "单独记录失败" in vision.snapshot()["visionProgress"]["parallelReason"]
@@ -452,6 +455,7 @@ async def test_serial_profile_keeps_known_kv_limit(tmp_path, monkeypatch, parall
     assert control.begin(rows, [20000]) == 1
     assert "单独记录失败" not in vision.snapshot()["visionProgress"]["parallelReason"]
     assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "unsupported"
+    control.end(True)
     await control.close()
     assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "checking"
 
@@ -500,6 +504,23 @@ def test_queued_foreground_cannot_reserve_kv_twice_for_busy_slots(tmp_path, dema
     assert not control.guard(rows, costs, slots=assigned)
 
 
+@pytest.mark.parametrize("fresh", [False, True])
+def test_new_queue_pressure_alone_cannot_cancel_a_live_lane(tmp_path, fresh):
+    control = runtime(tmp_path)
+    control.profile = replace(control.profile, ctx_size=262144)
+    if fresh:
+        control.refresh(sample())
+    rows = slots()
+    rows[0]["n_prompt_tokens"] = 196000
+    assert control.begin(rows, [8192], slots=[7]) == 1
+    assert control.can_submit(rows, [8192], [7])
+    control.set_pressure(1, 7)
+    assert not control.can_submit(rows, [8192], [7])
+    assert control.guard(rows, [8192], slots=[7])
+    rows[1].update(is_processing=True, n_prompt_tokens=20000)
+    assert not control.guard(rows, [8192], slots=[7])
+
+
 def test_finishing_a_lane_keeps_the_original_calibrated_growth_budget(tmp_path):
     control = runtime(tmp_path)
     control.tiers[2].update(ram=9*1024*M, tokens=128000)
@@ -525,6 +546,85 @@ def test_zero_pressure_disallows_singleton_and_stale_fallback(tmp_path):
     control.set_pressure(3, 4)
     assert control.width() == 1
     assert control.begin(slots(), [10]) == 1
+
+
+def test_shared_capacity_race_and_suspension_preserve_a_learned_width(tmp_path):
+    from unittest.mock import Mock
+
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=Mock())
+    control._bindings["verify", "text"] = "verify"
+    control._tracks["verify"] = track = capacity._Track(6, width=3, qualified=3)
+    control.joint = Mock()
+    control.joint.limit.return_value = 2
+    control.joint.reserve.return_value = grant = SimpleNamespace(revoked=False)
+    control.joint.valid.return_value = control.joint.release.return_value = True
+    control.refresh(sample(worker=WorkerUsage((M, M), M, 1)))
+    assert control.width() == 2
+    assert control.begin(slots(), [512] * 3, purpose="verify") == 2
+    assert not control.begin(slots(), [512] * 3, purpose="verify")
+    control.joint.reserve.assert_called_once()
+    assert control.authorized()
+    control.joint.valid.return_value = False
+    assert not control.authorized()
+    control.refresh(sample(worker=WorkerUsage((2*M, 2*M), 10*M, 1.25)))
+    control.end(True)
+    control.joint.release.assert_called_once_with(grant, True)
+    assert not track.peak.cpu and not track.peak.ram and not track.peak.vram
+    assert track.completed == 2
+    control.set_pressure(0, 3, 1, suspended=True)
+    assert control.width() == 0 and not control.authorized()
+    assert control.vision._progress["parallelReasonCode"] == "foreground_suspended"
+    assert track.width == 3
+    control.joint.limit.return_value = None
+    control.set_pressure(5, 3)
+    assert control.width() == 3
+    control.set_pressure(0, 3, 1, suspended=True)
+    control.set_pressure(0, 3, 1)
+    assert track.width == 1
+
+
+def test_joint_denial_fences_unmeasured_singletons(tmp_path):
+    from unittest.mock import Mock
+
+    control = runtime(tmp_path)
+    control.joint = Mock()
+    control.joint.limit.return_value = None
+    control.joint.reserve.return_value = None
+    assert not control.begin(slots(), [256])
+    control.joint.reserve.assert_called_once_with("vision", 1, None)
+    assert not control.measurement and not control.authorized()
+    assert control.vision._progress["parallelReasonCode"] == "joint_capacity"
+
+
+def test_changed_joint_generation_fences_even_a_completed_main_result(tmp_path):
+    from vastarmorai_service_manager.materials_sync.joint_capacity import JointCapacity
+    from vastarmorai_service_manager.materials_sync.vision import _Pause
+
+    control = runtime(tmp_path)
+    control.joint = joint = JointCapacity()
+    joint.pin("vision", "a")
+    assert control.begin(slots(), [256]) == 1
+    joint.pin("vision", "b")
+    assert control.changed() and not control.authorized()
+    with pytest.raises(_Pause):
+        control.end(True)
+    assert not control.changed() and not joint.snapshot()["vision"]
+
+
+def test_high_smt_cost_allows_only_an_idle_standalone_retry(tmp_path):
+    control = runtime(tmp_path)
+    control._bindings["verify", "text"] = "verify"
+    track = control._tracks["verify"] = capacity._Track(6)
+    track.peak.observe(1, [M, M], M, 22)
+    control.refresh(sample())
+    control.set_pressure(6, 1)
+    assert control.begin(slots(), [256], purpose="verify") == 0
+    control.set_pressure(6, 0)
+    control.refresh(sample(cpu_free=3))
+    assert control.begin(slots(), [256], purpose="verify") == 0
+    control.refresh(sample())
+    assert control.begin(slots(), [256, 256], purpose="verify") == 1
 
 
 @pytest.mark.parametrize("manual", [True, False])
@@ -611,6 +711,45 @@ def test_native_pool_and_initial_mapping_are_charged_once(tmp_path):
     assert peak.estimate(3, 2) == dict(vram=[562.5*M, 540*M], ram=1980*M, cpu=pytest.approx(16.22))
 
 
+def test_pinned_pool_accounts_for_the_measured_total_without_reducing_host_reserve(tmp_path):
+    control = runtime(tmp_path)
+    control.latest = sample(cpu_cores=24, cpu_free=18, pool_cores=12, pool_free=8.3,
+                            vram_free=(8192*M,)*2)
+    track = control._tracks["verify"] = capacity._Track(6)
+    track.peak.observe(1, [0, 0], 0, 6)
+    assert not control.allowed(control.latest, control._tier("verify", 6))
+    track.peak.observe(4, [0, 0], 0, 6.25)
+    six = control._tier("verify", 6)
+    assert six["cpu"] == 11 and six["poolCpu"] == 8.25
+    assert control.allowed(control.latest, six)
+    assert not control.allowed(replace(control.latest, cpu_free=11.9), six)
+    assert not control.allowed(replace(control.latest, pool_free=8.2), six)
+    track.trials[6] = dict(six, cpu=9)
+    assert not control.allowed(control.latest, control._tier("verify", 6))
+
+
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("delta", [None, 0, 1.5])
+def test_only_sampled_success_advances_the_pool_cost_boundary(tmp_path, success, delta):
+    from unittest.mock import Mock
+
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=Mock())
+    track = control._tracks["verify"] = capacity._Track(6, width=5, qualified=5)
+    track.peak.observe(1, [0, 0], 0, 6)
+    track.peak.observe(4, [0, 0], 0, 6.25)
+    start = sample(sampled_ns=time.monotonic_ns() - 250_000_000, worker=WorkerUsage((0, 0), M, 1),
+                   pool_cores=12, pool_free=9)
+    control.measurement = capacity.Measurement(start, 5, "verify")
+    control.latest = start if delta is None else replace(
+        start, sampled_ns=start.sampled_ns + 250_000_000, worker=WorkerUsage((0, 0), M, 1 + delta))
+    control.end(success, failure=not success)
+    assert track.completed == (5 if success else 0)
+    assert control._tier("verify", 6)["poolCpu"] == (7.25 if success and delta else 8.25)
+    track.peak.observe(5, [0, 0], 0, 6.5)
+    assert control._tier("verify", 6)["poolCpu"] == 7.5
+
+
 def test_worker_usage_rejects_pid_reuse(tmp_path, monkeypatch):
     resources = capacity.resources
     worker = (8020, 123, 12.25)
@@ -624,6 +763,47 @@ def test_worker_usage_rejects_pid_reuse(tmp_path, monkeypatch):
     monkeypatch.setattr(resources, "allocation", lambda checked, pci: (2*M, 3*M))
     assert sampler._usage() == WorkerUsage((2*M, 3*M), 16*M, 5.5)
     process.create_time = lambda: 16.0
+    with pytest.raises(resources.DeviceChanged):
+        sampler._usage()
+
+
+def test_local_credit_requires_a_continuous_measured_background_batch():
+    worker = WorkerUsage((0, 0), 1024, 1)
+    initial = sample(sampled_ns=0, worker=worker, worker_cores=4, pool_cores=7, pool_free=4)
+    peak = capacity.resources.WorkerPeak(initial)
+    for n, (active, expected) in enumerate([(True, 0), (True, 3), (False, 0), (True, 0), (True, 3)], 1):
+        current = replace(initial, sampled_ns=n * 250_000_000)
+        peak.account_pool(current, active)
+        peak.observe_worker(current)
+        assert peak.pool_accounted == expected
+    peak.account_pool(replace(initial, sampled_ns=3_000_000_000), True)
+    assert not peak.pool_accounted
+
+
+def test_cpu_only_worker_sampler_uses_verified_process_without_kfd(tmp_path, monkeypatch):
+    resources = capacity.resources
+    worker = (8020, 123, 12.25)
+    profile = replace(runtime(tmp_path).profile, pci=(), devices=(), vram_total=())
+    process = SimpleNamespace(create_time=lambda: worker[2], oneshot=nullcontext,
+                              cpu_times=lambda: SimpleNamespace(user=3, system=2.5),
+                              memory_info=lambda: SimpleNamespace(rss=16*M))
+    monkeypatch.setattr(resources.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(resources.vision_model, "alive", lambda current: current == worker)
+    monkeypatch.setattr(resources, "allocation", lambda *_: pytest.fail("unexpected KFD lookup"))
+    sampler = resources.Sampler(profile, worker)
+    assert sampler._usage() == WorkerUsage((), 16*M, 5.5)
+    bound = resources.Sampler(profile, worker, cpus=(0, 2))
+    process.threads = lambda: [SimpleNamespace(id=124)]
+    masks = {123: {0, 2}, 124: {0}}
+    monkeypatch.setattr(resources.os, "sched_getaffinity", masks.__getitem__, raising=False)
+    assert bound._usage() == sampler._usage()
+    masks[124].add(1)
+    with pytest.raises(resources.DeviceChanged):
+        bound._usage()
+    masks[123] = {2}
+    with pytest.raises(resources.DeviceChanged):
+        bound._usage()
+    monkeypatch.setattr(resources.vision_model, "alive", lambda current: False)
     with pytest.raises(resources.DeviceChanged):
         sampler._usage()
 

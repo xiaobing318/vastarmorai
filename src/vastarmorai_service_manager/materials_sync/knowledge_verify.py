@@ -24,6 +24,7 @@ from vastarmorai_mcp_materials.knowledge_verify import (
 from .. import lifecycle_gate
 from . import pixel_access, vision_model as model
 from .slot_leases import ReaderLease
+from .vision import mark_unreleased
 from .pipeline import markdown_history, projection
 
 if TYPE_CHECKING:
@@ -214,10 +215,18 @@ async def _infer(manager: Supervisor, request: Request, payload: dict,
             permits = await asyncio.to_thread(pixel_access.current, scheduler, payload["revision"])
             prompt, image, count = await asyncio.to_thread(_prepare, repository, payload, permits=permits)
     lease = ReaderLease(manager, generation) if hasattr(manager, "_live_key") else None
+    invalidate = False
+    submitted = False
+
+    def on_send():
+        nonlocal submitted
+        submitted = True
+
     try:
         async with model.connection(sampler) as client:
-            async with asyncio.timeout(deadline - time.monotonic() - 5):
+            async with asyncio.timeout(deadline - time.monotonic() - 5) as admission:
                 while True:
+                    sampled_ns = time.monotonic_ns()
                     slots = await model.slots(client)
                     if not await ready():
                         return None
@@ -227,13 +236,24 @@ async def _infer(manager: Supervisor, request: Request, payload: dict,
                             return None
                         slot = max(free)
                         break
-                    slot = await lease.acquire(worker, sampler.name, slots)
+                    slot = await lease.acquire(worker, sampler.name, slots, sampled_ns)
                     if slot >= 0:
-                        if await model.resident(sampler) != worker or not await ready():
+                        # A failed process check invalidates this pool.
+                        # Before submission only the gateway grant needs sealing.
+                        invalidate = True
+                        try:
+                            if await model.resident(sampler) != worker:
+                                return None
+                        except asyncio.CancelledError:
+                            invalidate = admission.expired()
+                            raise
+                        invalidate = False
+                        if not await ready():
                             return None
                         break
                     await asyncio.sleep(.05)
-            task = asyncio.create_task(model.complete(client, slot, prompt, image, max_tokens=128, json_object=True))
+            task = asyncio.create_task(model.complete(client, slot, prompt, image, max_tokens=128, json_object=True,
+                                                      on_send=on_send))
             try:
                 async with asyncio.timeout(deadline - time.monotonic() - 5):
                     while not task.done():
@@ -249,15 +269,20 @@ async def _infer(manager: Supervisor, request: Request, payload: dict,
                 try:
                     async with asyncio.timeout(deadline - time.monotonic()):
                         await asyncio.gather(task, return_exceptions=True)
-                        await model.released(client, slot)
-                        released = True
+                        if submitted:
+                            await model.released(client, slot)
+                            # A replacement worker can expose the same idle slot
+                            # number while its predecessor is still running.
+                            released = await model.resident(sampler) == worker and time.monotonic() < deadline
                 finally:
-                    if not released:
-                        scheduler.vision.unreleased = True
-                        scheduler.log.warning("未能确认核读槽位释放，已暂停核读和后台视觉推理")
+                    if submitted and not released:
+                        mark_unreleased(scheduler.vision, scheduler.embedding)
+                        scheduler.log.warning("未能确认核读槽位释放，已暂停核读和两个模型的后台派发")
     finally:
         if lease:
-            await lease.close(abandon=scheduler.vision.unreleased)
+            await lease.close(abandon=scheduler.vision.unreleased, invalidate=invalidate)
+    if not released:
+        return None
     async with asyncio.timeout(deadline - time.monotonic()):
         if await model.resident(sampler) == worker and await ready():
             if selecting and (await asyncio.to_thread(statements) != approved or not await ready()):

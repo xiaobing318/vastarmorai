@@ -847,6 +847,7 @@ class Intake(knowledge_batch.BatchQueue):
         if job["action"] != "enrich" or job.get("retryReading") or job.get("replacement"):
             return [(job, i) for i in self.window(job, width)]
         selected = [(job, i) for i in self._waiting(job, width)]
+        candidates = {}
         if 0 < len(selected) < width:
             owners = {item["id"] for item in job["items"]}
             batches = {job.get("batchId")}
@@ -869,13 +870,30 @@ class Intake(knowledge_batch.BatchQueue):
                         break
                     owners.update(ids)
                     batches.add(row["batchId"])
-                    peer = self._take(db, row, items)
+                    # Keep extra candidates queued until the shared byte budget
+                    # is checked outside this transaction.
+                    candidates[row["id"]] = row
+                    peer = dict(id=row["id"], done=row["done"], items=items,
+                                ready=args.get("ready", ()), costs=args.get("costs", {}))
                     selected.extend((peer, i) for i in self._waiting(peer, width - len(selected)))
                     if len(selected) == width:
                         break
         if len(selected) < 2:
             return selected
-        return selected[:self._budget([owner["items"][i]["id"] for owner, i in selected])]
+        selected = selected[:self._budget([owner["items"][i]["id"] for owner, i in selected])]
+        peers = {owner["id"]: owner for owner, _ in selected if owner is not job}
+        if peers:
+            with self._db() as db:
+                if self._claim(db, job) is None:
+                    raise CancelledError
+                current = {r["id"]: r for r in db.execute(
+                    "SELECT jobs.*,batch AS batchId FROM jobs LEFT JOIN batch_jobs ON job=id "
+                    "WHERE id IN (SELECT value FROM json_each(?))", (_encode(list(peers)),))}
+                if any(current.get(uid) != candidates[uid] for uid in peers):
+                    raise CancelledError
+                for uid, peer in peers.items():
+                    peer.update(self._take(db, current[uid], peer["items"]))
+        return selected
 
     @staticmethod
     def _progress(db, job, args, message, removed=()):

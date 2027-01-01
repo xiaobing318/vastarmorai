@@ -75,7 +75,7 @@
     "port": 31810,
     "healthPath": "/vastarmorai/health",
     "maxModelRequestMiB": 256,
-    "maxConcurrentModelRequests": 8,
+    "maxConcurrentModelRequests": 16,
     "modelRequestBodyTimeoutSeconds": 120,
     "enableCorsProxy": false,
     "maxRequestBodyBytes": 4194304,

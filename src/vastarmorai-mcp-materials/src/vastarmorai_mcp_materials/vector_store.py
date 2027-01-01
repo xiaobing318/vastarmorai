@@ -28,6 +28,11 @@ FILENAME = "materials-vectors.sqlite3"
 type Stamp = tuple[int, int, int, int, int]
 
 
+def ready_token(revision: str, model: str, stamp: Stamp) -> str:
+    """Match a loaded official index without exposing the database or file identity."""
+    return hashlib.sha256(json.dumps([revision, model, stamp]).encode()).hexdigest()
+
+
 def cache_path(path: Path) -> Path:
     """Keep a managed cache under the same home. Isolated stores stay isolated."""
     profile = path.absolute().parent

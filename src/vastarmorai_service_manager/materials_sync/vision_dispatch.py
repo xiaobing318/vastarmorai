@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextvars import ContextVar
 from dataclasses import dataclass
 import time
 
@@ -14,6 +15,46 @@ from . import vision_wave as wave
 from .summary_policy import EmptyMaterial, MissingSummary
 from .vision import _Pause, _Unreleased
 from .vision_execution import capture
+
+
+@dataclass(slots=True)
+class _Producers:
+    """Leaves of one preparation window, including readers awaiting a result."""
+    count: int = 0
+    arrived: asyncio.Event | None = None
+
+
+_producers = ContextVar("_producers", default=None)
+
+
+def producer_tasks(operations):
+    """A reader awaiting its own page tasks cannot supply another request."""
+    parent = _producers.get()
+    group = parent or _Producers()
+    with _producers.set(group):
+        tasks = [asyncio.create_task(operation) for operation in operations]
+    remaining = len(tasks)
+    if not remaining:
+        return tasks
+    group.count += remaining - int(parent is not None)
+
+    def finished(_):
+        nonlocal remaining
+        remaining -= 1
+        # When the last child ends the parent can prepare its next stage.
+        if remaining or parent is None:
+            group.count -= 1
+            if group.arrived:
+                group.arrived.set()
+
+    for task in tasks:
+        task.add_done_callback(finished)
+    return tasks
+
+
+def preparation_width(width):
+    # Single-lane fallback also covers unknown resource capacity.
+    return width * 2 if width > 1 else width
 
 
 def _completed(result):
@@ -59,6 +100,7 @@ class _Ticket:
     request: wave.Request
     result: asyncio.Future
     cost: int
+    producers: _Producers | None
 
 
 def _new_batch(queue):
@@ -77,6 +119,14 @@ class Dispatcher:
     def waiting(self):
         with self.vision._lock:
             self.vision._progress["waiting"] = max(0, len(self.queue) - self.reserved)
+
+    def selection(self, purpose, count, compatible, width, reason, wait=0):
+        with self.vision._lock:
+            self.vision._progress.update(candidates=count, compatible=compatible, preparedWidth=width)
+        self.vision.scheduler.log.debug(
+            "materials-vision selection monotonic_ns=%d purpose=%s candidates=%d compatible=%d "
+            "preparedWidth=%d selected=%d waitMs=%.2f reason=%s",
+            time.monotonic_ns(), purpose, count, compatible, width, min(compatible, width), wait * 1000, reason)
 
     def delivered(self, request):
         # A normal stream completion can still be invalidated before its caller resumes.
@@ -105,7 +155,7 @@ class Dispatcher:
         request = wave.Request(generate, interrupted, policy_changed=policy_changed, queue_changed=queue_changed,
                                batch_added=added,
                                ticket_cancelled=result.cancelled, caller_cancelled=cancelled, execution=execution)
-        self.queue.append(_Ticket(request, result, _cost(request)))
+        self.queue.append(_Ticket(request, result, _cost(request), _producers.get()))
         self.waiting()
         self.arrived.set()
         if not self.runner or self.runner.done():
@@ -153,7 +203,8 @@ class Dispatcher:
                 first = self.queue[0]
                 execution = first.request.execution
                 capacity = self.vision.capacity
-                deadline = time.monotonic() + .35
+                start = time.monotonic()
+                deadline = start + .35
                 key = execution.batch()
 
                 def compatible():
@@ -162,17 +213,30 @@ class Dispatcher:
                 def target():
                     return capacity.width(execution.purpose, channel=execution.channel)
 
+                group = first.producers
+                reason = "width"
                 while len(compatible()) < target() and not first.request.cancelled():
+                    if group:
+                        # Include incompatible tickets. Their readers cannot
+                        # prepare another stage until this queue makes progress.
+                        if sum(t.producers is group for t in self.queue) >= group.count:
+                            reason = "ready"
+                            break
+                        group.arrived = self.arrived
                     self.arrived.clear()
                     try:
                         await asyncio.wait_for(self.arrived.wait(), max(0, deadline - time.monotonic()))
                     except TimeoutError:
+                        reason = "deadline"
                         break
-                batch = sorted(compatible(), key=lambda t: abs(t.cost - first.cost))[:target()]
+                peers, width = compatible(), target()
+                self.selection(execution.purpose, len(self.queue), len(peers), width,
+                               reason if width else "paused", time.monotonic() - start)
+                batch = sorted(peers, key=lambda t: abs(t.cost - first.cost))[:width]
                 if not batch:
                     raise _Pause
                 try:
-                    with self.vision._reserve():
+                    with self.vision._reserve(revision=execution.revision):
                         answers = await self.execute(probe, execution.revision, [t.request for t in batch],
                                                      [t.cost for t in batch])
                 except _Pause:
@@ -219,11 +283,13 @@ class Dispatcher:
             raise _Pause
         width = 0
         success = False
+        deferred = False
         lease = None
         verified = False
         wave_id = 0
         try:
             async with model.connection(target) as client:
+                sampled_ns = time.monotonic_ns()
                 rows = await model.slot_snapshot(client)
                 if len(rows) != getattr(vision, "_verified_parallel", len(rows)):
                     raise _Pause
@@ -237,7 +303,7 @@ class Dispatcher:
                 if not candidate:
                     raise _Pause
                 if getattr(probe, "supports_shared", False) is True:
-                    wave_id = time.monotonic_ns()
+                    wave_id = sampled_ns
                     slots = await probe.reserve_wave(wave_id, target.name, worker, len(rows), available, candidate)
                     if (not slots or getattr(probe, "native_queue", False) is True
                             or len(slots) > candidate or len(set(slots)) != len(slots)
@@ -262,13 +328,18 @@ class Dispatcher:
                         raise _Pause
                     lease = wave.Lease(wave_id, available[:width], set(rows))
 
+                    def remaining(snapshot, check):
+                        # A returned slot may already have been reused by the
+                        # foreground. Only charge held slots for our growth.
+                        kept = [(s, c) for s, c in zip(lease.slots, costs) if s in lease.held]
+                        return check(snapshot, [c for _, c in kept], slots=[s for s, _ in kept])
+
+                    lease.admission = lambda snapshot: remaining(snapshot, capacity.can_submit)
+
                 def guard(snapshot):
                     if not lease:
                         return capacity.guard(snapshot, costs[:width])
-                    # The gateway can reuse finished slots while siblings are
-                    # still generating. Only charge held slots for our growth.
-                    kept = [(slot, cost) for slot, cost in zip(lease.slots, costs) if slot in lease.held]
-                    return not kept or capacity.guard(snapshot, [c for _, c in kept], slots=[s for s, _ in kept])
+                    return not lease.held or remaining(snapshot, capacity.guard)
 
                 results = await wave.run(vision, probe, client, worker, revision, requests[:width], guard,
                                          **({"lease": lease} if lease else {}))
@@ -280,6 +351,7 @@ class Dispatcher:
                     or any(r.cancelled() for r in requests[:width])):
                 raise _Unreleased if vision.unreleased else _Pause
             success = all(map(_completed, results))
+            deferred = not success and all(_completed(r) or isinstance(r, wave.Deferred) for r in results)
             return results
         finally:
             self.reserved = 0
@@ -287,12 +359,16 @@ class Dispatcher:
                 if width:
                     if lease and lease.failure:
                         capacity.end(False, failure=True)
+                    elif deferred:
+                        capacity.end(False, deferred=True)
                     else:
                         capacity.end(success)
             finally:
                 if wave_id:
-                    # Never return uncertain slots to the gateway's shared pool.
-                    await probe.release_wave(wave_id, abandon=lease is not None and not verified)
+                    # A failed final identity check invalidates the free list.
+                    # Only an unresolved producer permanently blocks both pools.
+                    await probe.release_wave(wave_id, abandon=vision.unreleased,
+                                             invalidate=lease is not None and not verified and not vision.unreleased)
 
     async def ocr(self, probe, revision, images, *, positions=None):
         vision = self.vision
@@ -318,6 +394,8 @@ class Dispatcher:
         if positions is None:
             positions = [None] * len(images)
         requests = [request(image, position) for image, position in zip(images, positions, strict=True)]
+        self.selection("ocr", len(requests), len(requests),
+                       vision.capacity.width("ocr", channel="transcription"), "ready")
         results = await self.execute(probe, revision, requests, list(map(_cost, requests)))
         for item, result in zip(requests, results):
             if _completed(result):

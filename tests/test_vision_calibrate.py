@@ -55,7 +55,7 @@ def test_dispatch_only_after_cleanup_and_recompute_peaks(tmp_path, managed, caps
     session.apply()
     apply.assert_called_once_with(target, KEY, [
         dict(width=2, binding=BINDING, vram=[9, 9], foreground=[13, 15], cpu=2.5, ram=10, tokens=12502, p95=300,
-             trials=20, prefill=True, overlap=False, slots=8, demand=6, retained=2, completed=2, queued=0,
+             trials=20, prefill=True, overlap=False, slots=8, demand=8, retained=2, completed=2, queued=2,
              backgroundLimit=0, excessDispatches=0, maxGatewayWaitMs=12, maxNativeAdmissionMs=15)
     ], TOKEN, embedding={})
     with pytest.raises(ValueError):
@@ -118,10 +118,11 @@ def test_no_partial_pass(missing, tmp_path, managed):
 
 
 @pytest.mark.parametrize("change", [
-    {"workerPid": 124}, {"workerStarted": 101.5}, {"runId": "restarted"}, {"unreleased": 1}, {"resumed": -1},
+    {"workerPid": 124}, {"workerStarted": 101.5}, {"workerPort": 19001}, {"routerPid": 101},
+    {"routerPid": 123}, {"runId": "restarted"}, {"unreleased": 1}, {"resumed": -1},
     {"prefill": True}, {"early": True}, {"generation": True}, {"slots": None}, {"slots": 2}, {"foreground": 5},
     {"incrementP95": 1}, {"baseline": [100] * 19}, {"preempting": [401] * 20, "preemptingP95": 401,
-     "incrementP95": 301}, {"waves": [1] * 20}, {"queued": [False] * 20}, {"queued": [1] * 20},
+     "incrementP95": 302}, {"waves": [1] * 20}, {"queued": [False] * 20}, {"queued": [1] * 20},
     {"retained": [2] * 19 + [1]}, {"completed": [2] * 19}, {"excessDispatches": [1] * 20},
     {"backgroundLimit": [3] * 20}, {"gatewayWaitMs": [401] * 20}, {"nativeAdmissionMs": [402] * 20},
     {"nativeAdmissionMs": [float("inf")] * 20},
@@ -140,16 +141,17 @@ def test_queued_foreground_allows_long_prefill_and_no_background_restarts(tmp_pa
     session = tool.Calibration(None)
     probe(session, 2)
     normal, prefill = sample(3), sample(3, True)
-    assert normal["resumed"] == 0 and normal["queued"] == [1] * 20
+    assert normal["resumed"] == 0 and normal["queued"] == [3] * 20
+    normal.update(preempting=[549] * 20, preemptingP95=549, incrementP95=449)
     prefill.update(preempting=[6200], nativeAdmissionMs=[6000], gatewayWaitMs=[30])
     session.record(3, False, normal)
     session.record(3, True, prefill)
     report = collect(session, tmp_path, wave(2), FOREGROUND, wave(3), dict(FOREGROUND, width=3))
     assert report["limit"] == 3
     tier = report["tiers"][-1]
-    assert tier["retained"] == tier["completed"] == 3 and tier["queued"] == 1
+    assert tier["retained"] == tier["completed"] == tier["queued"] == 3
     assert tier["maxNativeAdmissionMs"] == 6000 and tier["maxGatewayWaitMs"] == 30
-    assert tier["p95"] == 300 and not {"recoveries", "release"} & tier.keys()
+    assert tier["p95"] == 449 and not {"recoveries", "release"} & tier.keys()
 
 
 def test_prefill_and_generation_must_share_the_execution_epoch(tmp_path):
@@ -294,7 +296,7 @@ def test_refuse_invalid_handoff_without_cleanup(problem, tmp_path, managed):
     else:
         data = json.loads(path.read_text(encoding="utf-8"))
         if problem == "old-format":
-            data["evidence"]["format"] = "vision-trials-v2"
+            data["evidence"]["format"] = f"vision-trials-v5/{tool.__version__}"
         elif problem == "upgrade-token":
             data["evidence"]["token"] = "0.22.0/" + "b" * 32 + "/" + TOKEN
         else:

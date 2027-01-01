@@ -15,6 +15,7 @@ from .config import (
     DOCUMENT_TEMPLATE, INPUT_BYTES, MIN_CONTENT_BYTES, MIN_SIMILARITY, QUERY_TEMPLATE,
     EmbeddingSettings, validate_dimensions,
 )
+from .records import _SemanticBudget
 
 if TYPE_CHECKING:
     from .materials import MaterialDocument, SearchHit, _Query
@@ -101,7 +102,9 @@ def checked_vector(values: Sequence[float], dimensions: int | None = None) -> Ve
     return array("f", (value / norm for value in scaled))
 
 
-def _check_deadline(deadline: float | None) -> None:
+def _check_deadline(deadline: float | _SemanticBudget | None) -> None:
+    if isinstance(deadline, _SemanticBudget):
+        deadline = deadline.deadline
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("向量评分超时")
 
@@ -206,7 +209,8 @@ def can_expand(query: _Query, lexical: Sequence[SearchHit]) -> bool:
 
 def hybrid_hits(candidates: Sequence[MaterialDocument], query: _Query,
                 lexical: list[SearchHit], scores: Mapping[str, float] | Scorer,
-                min_similarity: float = MIN_SIMILARITY, *, deadline: float | None = None) -> list[SearchHit]:
+                min_similarity: float = MIN_SIMILARITY, *,
+                deadline: float | _SemanticBudget | None = None) -> list[SearchHit]:
     """Never broaden a scoped request or substitute a missing source."""
     from .materials import SearchHit, _evidence_status, _is_catalog
     from .ranking import _topic_candidates, tie_key

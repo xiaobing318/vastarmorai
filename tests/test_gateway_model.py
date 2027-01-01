@@ -24,7 +24,7 @@ MIB = 1024 * 1024
 def test_default_limits_and_opt_in_relay():
     settings = gateway.parse_gateway_settings(_root_config())
     assert settings.max_model_request_body_bytes == 256 * MIB
-    assert settings.max_concurrent_model_requests == 8
+    assert settings.max_concurrent_model_requests == 16
     assert settings.model_request_body_timeout_seconds == 120
     assert settings.enable_cors_proxy is False
 
@@ -69,7 +69,7 @@ async def test_model_limit_counts_actual_bytes_before_contacting_upstream(delta,
         result = await web.post(MODEL, content=chunks(), headers=headers)
         assert result.status_code == (413 if delta == 1 else 200)
         assert received == ([] if delta == 1 else [(b"a" * (MIB - 2) + b"b" * (2 + delta), str(MIB + delta))])
-        assert app.state.proxy._model_slots._value == 8
+        assert app.state.proxy._model_slots._value == 16
 
 
 async def test_rejects_excessive_or_invalid_length_before_reading():
@@ -81,7 +81,7 @@ async def test_rejects_excessive_or_invalid_length_before_reading():
         for length, status in [(str(MIB + 1), 413), ("-1", 400), ("not-a-number", 400)]:
             response = await web.post(MODEL, headers={"content-length": length}, content=unwanted())
             assert response.status_code == status
-        assert app.state.proxy._model_slots._value == 8
+        assert app.state.proxy._model_slots._value == 16
 
 
 @pytest.mark.parametrize("method,path", [("POST", CONTROL), ("POST", LOOKUP), ("GET", RESUME), ("GET", "/models")])
@@ -108,7 +108,7 @@ async def test_concurrency_budgets_are_independent_and_apply_before_upload():
         try:
             async with asyncio.timeout(5):
                 for method, path, count, shared_paths in [
-                    ("POST", MODEL, 8, ["/completions", "/v1/embeddings"]),
+                    ("POST", MODEL, 16, ["/completions", "/v1/embeddings"]),
                     ("POST", CONTROL, 4, [LOOKUP]),
                     ("GET", RESUME, 8, []),
                     ("GET", "/models", 16, []),
@@ -129,6 +129,48 @@ async def test_concurrency_budgets_are_independent_and_apply_before_upload():
         assert all(result.status_code == 200 for result in responses)
         assert app.state.proxy._relay_slots._value == 24
         assert (await web.post(MODEL)).status_code == 200
+
+
+async def test_default_admission_includes_requests_queued_inside_an_eight_slot_model():
+    native = asyncio.Semaphore(8)
+    release = asyncio.Event()
+    forwarded = asyncio.Queue()
+    running = set()
+
+    async def upstream(request):
+        number = int(request.content)
+        forwarded.put_nowait(number)
+        async with native:
+            running.add(number)
+            try:
+                await release.wait()
+                return httpx.Response(200, json=number)
+            finally:
+                running.remove(number)
+
+    async with clients(upstream) as (app, web), asyncio.timeout(5), asyncio.TaskGroup() as group:
+        def start(number):
+            return group.create_task(web.post(MODEL, content=str(number).encode()))
+
+        requests = {i: start(i) for i in range(16)}
+        assert {await forwarded.get() for _ in requests} == set(requests)
+        assert len(running) == 8
+        assert app.state.proxy.main_slots.snapshot()["mainDemand"] == 16
+        overflow = await web.post(MODEL, content=b"16")
+        assert overflow.status_code == 429 and overflow.headers["retry-after"] == "1"
+        assert overflow.json() == {"error": "model_concurrency_limit"} and forwarded.empty()
+
+        # Cancelling one queued caller releases its admission without disturbing
+        # the eight streams still waiting for upstream response headers.
+        cancelled = requests.pop(next(iter(requests.keys() - running)))
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        requests[17] = start(17)
+        assert await forwarded.get() == 17 and len(running) == 8
+        release.set()
+    assert all(task.result().json() == i for i, task in requests.items())
+    assert not running and app.state.proxy._model_slots._value == 16
 
 
 @pytest.mark.parametrize("cancel", [False, True])

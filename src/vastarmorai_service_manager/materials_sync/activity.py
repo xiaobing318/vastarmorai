@@ -29,6 +29,7 @@ class _Endpoint:
     pid: int
     created: float
     executable: str
+    database_reader: bool = False
 
     def record(self) -> dict:
         return {"pid": self.pid, "createTime": self.created, "executablePath": self.executable}
@@ -59,7 +60,7 @@ def _targets(manager: Supervisor) -> tuple[int, tuple[_Endpoint, ...]]:
                 or launcher["pid"] == pid and identity["executablePath"] != launcher["executablePath"]):
             raise ValueError("Materials listener changed")
         targets.append(_Endpoint(name, "127.0.0.1", info["port"], pid, identity["createTime"],
-                                 identity["executablePath"]))
+                                 identity["executablePath"], name in readers))
     return generation, tuple(targets)
 
 
@@ -74,8 +75,9 @@ class ActivityProbe:
         self.business_observed = False
         self._last_unknown = 0
         self._lock = asyncio.Lock()
-        self._lease = WaveLease()
+        self._lease = WaveLease(self._lease_sample)
         self._pressure = None
+        self.reader_index = ""
         self._capacity = None
         self._running = False
         self._idle_seconds = 0
@@ -90,6 +92,16 @@ class ActivityProbe:
 
     def pause(self) -> None:
         self._running = False
+
+    @property
+    def suspended(self) -> bool:
+        """Only new submissions are blocked. Keep the learned capacity."""
+        return bool(self._running and self._pressure and self._pressure.suspended)
+
+    def defer_wave(self) -> None:
+        """The native worker has reported queued work after foreground submission."""
+        self._pressure.suspend(time.monotonic_ns())
+        self._apply_pressure()
 
     @property
     def native_queue(self) -> bool:
@@ -141,6 +153,25 @@ class ActivityProbe:
         async with self._lock:
             return await self._lease.trim(self._manager.route_generation, wave, slots)
 
+    async def authorize_wave(self, wave: int, slot: int) -> tuple[int, int] | None:
+        """Request one final send after preparation, fenced on both sides of IPC."""
+        async with self._lock:
+            if (not self._running or not self.limit or self.native_queue or self.wave != wave
+                    or not self.shared or not self._sequences):
+                return None
+            try:
+                generation = self._sequences[0]
+                expected = generation, self._sampled_targets
+                if _targets(self._manager) != expected:
+                    return None
+                granted = await self._lease.authorize(generation, wave, slot)
+                if (granted and self._running and self.limit and self.shared and self.wave == wave
+                        and _targets(self._manager) == expected):
+                    return granted
+            except IPC_ERRORS:
+                pass
+            return None
+
     async def offer_wave(self, wave: int, name: str) -> None:
         """The existing lease and its eventual release are independent of this optional notification."""
         if not self.business_observed or not wave or wave != self.wave or not self._sampled_targets:
@@ -152,12 +183,12 @@ class ActivityProbe:
             except (AdminError, ValueError, OSError, RuntimeError, psutil.Error, httpx.HTTPError):
                 pass
 
-    async def release_wave(self, wave: int, *, abandon=False) -> None:
+    async def release_wave(self, wave: int, *, abandon=False, invalidate=False) -> None:
         """Notify only the last verified gateway after the cancellation proof finishes."""
         async with self._lock:
             if not self._lease.peer and self._sampled_targets:
                 self._lease.peer = self._peers.get(self._sampled_targets[0])
-            await self._lease.release(wave, abandon=abandon)
+            await self._lease.release(wave, abandon=abandon, invalidate=invalidate)
             if not self.wave:
                 self._drain_ns = 0
 
@@ -179,6 +210,51 @@ class ActivityProbe:
     async def ready(self, seconds: int) -> bool:
         async with self._lock:
             return await self._ready(seconds)
+
+    async def ready_wave(self) -> bool:
+        """Measure probe latency separately from serialized grant and return calls."""
+        async with self._lock:
+            try:
+                async with asyncio.timeout(.25):
+                    return await self._ready(0)
+            except TimeoutError:
+                self._unavailable()
+                raise
+
+    def _observe_main(self, sample):
+        drain = sample["mainDrain"]
+        pending = sample.get("mainPending", False)
+        if type(drain) is not bool or type(pending) is not bool:
+            raise ValueError("Invalid native queue state")
+        blocked = drain or pending or len(set(sample["foregroundSlots"])) != sample["mainDemand"]
+        self._pressure.observe([sample], blocked=blocked)
+        self._drain_ns = (self._drain_ns or sample["sampledNs"]) if drain else 0
+
+    def _lease_sample(self, sample):
+        """An intervening grant or return can see a queue before the next poll."""
+        try:
+            stamp = sample["sampledNs"]
+            if type(stamp) is not int or not 0 <= time.monotonic_ns() - stamp < 10**9:
+                raise ValueError("Stale lease reply")
+            self._observe_main(sample)
+            self._apply_pressure()
+        except IPC_ERRORS:
+            self._unavailable()
+            raise
+
+    def _apply_pressure(self):
+        # Full saturation restarts the idle interval. Waiting or unpinned
+        # foreground jobs alone only suspend new work until ownership settles.
+        pressure = self._pressure
+        if not pressure.limit:
+            if self._running or pressure.foreground:
+                self._last_unknown = time.monotonic_ns()
+            self._running = False
+        self.limit = pressure.limit if self._running and not self.suspended else 0
+        if self._capacity:
+            self._capacity.set_pressure(self.limit, pressure.foreground, pressure.waiting,
+                                        suspended=self.suspended, activity=pressure.activity)
+        return bool(self.limit)
 
     async def _reconcile(self, generation, targets) -> None:
         """Supply fresh native evidence after an interrupted foreground stream."""
@@ -260,45 +336,51 @@ class ActivityProbe:
             if self._capacity and self._capacity.parallel != self._pressure.slots:
                 self._pressure = Pressure("main", self._capacity.parallel)
             pressure = self._pressure
-            pressure.observe(samples[:1] if self._capacity else samples[1:])
             if self._capacity:
                 self._lease.observe(samples[0])
+                self._observe_main(samples[0])
                 if not self.wave and samples[0].get("mainPending"):
                     # Keep this round paused. A subsequent activity snapshot
                     # must confirm the gateway retired the original producer.
                     await self._reconcile(generation, targets)
+            else:
+                pressure.observe(samples[1:])
+                # Directory-backed listeners contribute foreground demand only.
+                tokens = [s.get("officialIndex") for target, s in zip(targets[1:], samples[1:], strict=True)
+                          if target.database_reader]
+                token = tokens[0] if tokens else None
+                self.reader_index = (token if isinstance(token, str) and len(token) == 64
+                                     and all(value == token for value in tokens) else "")
             if not self._running and not self.wave:
-                idle = (not active and not pressure.foreground and previous in (None, self._sequences)
+                # A disconnected model producer can outlive the HTTP request.
+                # Include its verified retirement when restarting the idle clock.
+                for sample in (samples[:1] if self._capacity else samples[1:]):
+                    if events := sample[pressure.role + "Events"]:
+                        last = max(last, events[-1][1])
+                idle = (not active and not pressure.foreground and not pressure.suspended
+                        and previous in (None, self._sequences)
                         and start - last >= self._idle_seconds * 10**9)
                 if idle:
                     pressure.idle()
                     self._running = True
-            drain = self._capacity and samples[0]["mainDrain"]
-            if drain:
-                self._drain_ns = self._drain_ns or start
-            else:
-                self._drain_ns = 0
-            # Unpinned foreground jobs seal this wave. Once the native queue
-            # clears a partial pressure tier can continue on a fresh snapshot.
-            if not pressure.limit or drain and not self.wave and samples[0].get("mainPending"):
-                self._running = False
-                self._last_unknown = max(self._last_unknown, self.pressure_ns)
-            self.limit = pressure.limit if self._running else 0
-            if self._capacity:
-                self._capacity.set_pressure(self.limit, pressure.foreground, pressure.waiting)
-            return bool(self.limit and not drain)
+            return self._apply_pressure()
         except IPC_ERRORS:
-            self._last_unknown = time.monotonic_ns()
-            self._running = False
-            self.limit = 0
-            self._lease.shared = False
-            if self._pressure:
-                previous_pressure = self._pressure
-                self._pressure = Pressure(previous_pressure.role, previous_pressure.slots)
-                self._pressure.history.extend(previous_pressure.history)
-            if self._capacity:
-                self._capacity.set_pressure(0, 0)
+            self._unavailable()
             return False
+
+    def _unavailable(self):
+        self.reader_index = ""
+        self._last_unknown = time.monotonic_ns()
+        self._running = False
+        self.limit = 0
+        self._lease.shared = False
+        if self._pressure:
+            previous_pressure = self._pressure
+            self._pressure = Pressure(previous_pressure.role, previous_pressure.slots)
+            self._pressure.history.extend(previous_pressure.history)
+            self._pressure.activity = previous_pressure.activity + 1
+        if self._capacity:
+            self._capacity.set_pressure(0, 0)
 
     async def close(self) -> None:
         for peer in self._peers.values():
@@ -319,12 +401,16 @@ class IdleGate:
         self._sample = 0
         self._seconds = 0
         self._pause = False
+        self._lost = False
         self._active = False
-        self._state = (0, 0, (), 0)
+        self._state = (0, 0, (), 0, False, 0)
 
     @property
     def limit(self):
         return self._state[0] if time.monotonic_ns() - self._sample < 10**9 else 0
+
+    def readers_ready(self, token: str) -> bool:
+        return bool(token and self.limit and self._probe.reader_index == token)
 
     @property
     def foreground(self):
@@ -335,8 +421,16 @@ class IdleGate:
         return self._state[3]
 
     @property
+    def suspended(self):
+        return self._state[4]
+
+    @property
     def pressure_history(self):
         return self._state[2]
+
+    @property
+    def activity(self):
+        return self._state[5]
 
     @property
     def pressure_ns(self):
@@ -366,6 +460,10 @@ class IdleGate:
                     if self._stop.is_set():
                         break
                     observe_only = not requested and not self._active
+                    if self._lost:
+                        # Only the activity thread may reset an in-progress probe.
+                        self._probe._unavailable()
+                        self._lost = False
                     if self._pause or observe_only:
                         self._probe.pause()
                         self._pause = False
@@ -376,9 +474,12 @@ class IdleGate:
                     pressure = self._probe._pressure
                     if observe_only:
                         self._probe.pause()
-                    limit = 0 if self._pause or observe_only else self._probe.limit
-                    self._state = (limit, pressure.foreground, tuple(pressure.history), pressure.waiting)
-                    self._active = bool(limit)
+                    paused = self._pause or observe_only
+                    limit = 0 if paused else self._probe.limit
+                    suspended = not paused and self._probe.suspended
+                    self._state = (limit, pressure.foreground, tuple(pressure.history), pressure.waiting,
+                                   suspended, pressure.activity)
+                    self._active = bool(limit or suspended)
                     self._sample = start
                     self._condition.notify_all()
         finally:
@@ -396,11 +497,12 @@ class IdleGate:
             self._condition.wait_for(lambda: self._sample >= before or self._stop.is_set(), 1)
             return self._sample >= before and not self._stop.is_set() and bool(self.limit)
 
-    def pause(self):
+    def pause(self, *, unavailable=False):
         with self._condition:
             self._active = False
             self._pause = True
-            self._state = (0, self.foreground, self.pressure_history, self.waiting)
+            self._lost |= unavailable
+            self._state = (0, self.foreground, self.pressure_history, self.waiting, False, self.activity)
 
     def reset(self):
         if self._thread:
@@ -410,9 +512,9 @@ class IdleGate:
             self._thread = None
         self._probe.pause()
         self._probe._pressure = None
-        self._state = (0, 0, (), 0)
+        self._state = (0, 0, (), 0, False, 0)
         self._sample = self._seconds = 0
-        self._pause = self._active = False
+        self._pause = self._active = self._lost = False
 
     def close(self) -> None:
         self.reset()

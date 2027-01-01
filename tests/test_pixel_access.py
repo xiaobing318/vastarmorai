@@ -130,7 +130,8 @@ def test_permission_retired_during_image_work_blocks_dispatch_or_storage(setting
     _run(index)
     assert image.call_count == int(during == "response")
     assert index.progress["imageDone"] == index.progress["imageTotal"] == 0
-    assert put.call_count == index.progress["textTotal"] > 0
+    put.assert_not_called()
+    assert index.progress["textDone"] == index.progress["textTotal"] > 0
 
 
 def test_official_veto_retires_cached_vectors_immediately(settings, repository, monkeypatch):

@@ -21,7 +21,7 @@ class _Batch:
     send: Callable
     activity: BusinessActivity
     close_at: float
-    deadline: float
+    deadline_ns: int
     latest_deadline: float
     tokens: int = 0
     prompts: list[str] = field(default_factory=list)
@@ -32,10 +32,19 @@ class _Batch:
     vectors: list[Vector] | None = None
     timed_out: bool = False
 
+    @property
+    def deadline(self) -> float:
+        return self.deadline_ns / 1_000_000_000
+
     def observe(self, event: str) -> None:
         self.transport[event + "Ns"] = time.monotonic_ns()
         if event == "sent":
             self.activity.submitted(self.tickets)
+
+    def record(self, call: dict, position: int, *, complete: bool = True) -> None:
+        call.update(batchSize=len(self.prompts), batchRow=position, physicalDeadlineNs=self.deadline_ns)
+        if complete:
+            call.update(self.transport)
 
 
 class QueryBatches:
@@ -45,6 +54,10 @@ class QueryBatches:
         self._materials = materials
         self._lock = Lock()
         self._pending: _Batch | None = None
+
+    def check_current(self, model: EmbeddingSettings) -> None:
+        if current_embedding(self._materials) != model:
+            raise ValueError("嵌入模型已更换")
 
     def join(self, model: EmbeddingSettings, send: Callable, prompt: str, deadline: float,
              activity: BusinessActivity, call: dict) -> Vector | None:
@@ -74,12 +87,13 @@ class QueryBatches:
                 batch.sealed.set()
                 batch = None
             if batch is None:
-                batch = self._pending = _Batch(model, send, activity, now + _WINDOW, deadline, deadline)
+                batch = self._pending = _Batch(model, send, activity, now + _WINDOW, call["deadlineNs"], deadline)
             position = len(batch.prompts)
             batch.prompts.append(prompt)
             batch.tickets.append(call["demandSequence"])
+            call["batchId"] = batch.tickets[0]
             batch.tokens += tokens
-            batch.deadline = min(batch.deadline, deadline)
+            batch.deadline_ns = min(batch.deadline_ns, call["deadlineNs"])
             batch.latest_deadline = max(batch.latest_deadline, deadline)
             if len(batch.prompts) >= limit:
                 self._pending = None
@@ -92,14 +106,15 @@ class QueryBatches:
                     if self._pending is batch:
                         self._pending = None
                 # Revalidate after waiting. Never hold the queue lock during I/O.
-                if current_embedding(self._materials) != model:
-                    raise ValueError("嵌入模型已更换")
+                self.check_current(model)
                 with embedding_client.observe_request(batch.observe):
                     remaining = batch.deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("合并查询已过期")
                     vectors = send(model, batch.prompts, timeout=remaining)
                 # The client has already validated the index and dimension of every row.
+                if time.monotonic() >= batch.deadline:
+                    raise TimeoutError("合并查询已过期")
                 if len(vectors) != len(batch.prompts):
                     raise ValueError("嵌入查询响应数量无效")
                 batch.vectors = vectors
@@ -107,13 +122,15 @@ class QueryBatches:
                 batch.timed_out = True
                 raise
             finally:
-                call.update(batchSize=len(batch.prompts), batchRow=position, **batch.transport)
+                batch.record(call, position)
                 batch.done.set()
         elif not batch.done.wait(max(0, deadline - time.monotonic())):
+            with self._lock:
+                batch.record(call, position, complete=False)
             raise TimeoutError("等待合并查询超时")
         else:
             # Never mutate another caller's log, especially after a timeout.
-            call.update(batchSize=len(batch.prompts), batchRow=position, **batch.transport)
+            batch.record(call, position)
         if batch.timed_out or time.monotonic() >= deadline:
             raise TimeoutError("合并查询已过期")
         if batch.vectors is None:

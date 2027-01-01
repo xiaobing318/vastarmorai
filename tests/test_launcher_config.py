@@ -15,6 +15,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
 
+from tests.fixtures.access import deployment
 from vastarmorai_service_manager import cli, installation, providers, state
 from vastarmorai_service_manager.config import (
     gateway_capacity, gateway_configuration, has_legacy_proxy_flags, load_config, validate_configuration_data,
@@ -159,7 +160,7 @@ def test_shipped_model_presets_and_default_files(tmp_path):
         lines = portable_preset(presets / f"{name}.ini").splitlines()
         assert {f"[{name}]", "n-gpu-layers = auto", "split-mode = layer", "fit = on", "fit-target = 2048"} <= set(lines)
         if name == "Qwen3.8-27B":
-            assert "ctx-size = 131072" in lines
+            assert "ctx-size = 262144" in lines
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw["llamaServer"]["modelsRoot"] = "模型 with spaces"
@@ -375,6 +376,33 @@ def test_combined_tools_and_proxy_flags_conflict_with_gateway_setting(tmp_path, 
         validate_configuration_data(raw)
 
 
+@pytest.mark.parametrize("partition", [None, True, False])
+def test_cpu_partition_is_optional_and_preserved_by_admin_edits(deployment, partition):
+    schema = json.loads((ROOT / "vastarmorai.schema.json").read_bytes())["properties"]["llamaServer"]
+    assert schema["properties"]["partitionCpu"]["default"] is True
+    document, _ = deployment.launch_snapshot()
+    llama = document["llamaServer"]
+    assert "partitionCpu" not in llama
+    if partition is not None:
+        llama["partitionCpu"] = partition
+        state.write_json(deployment.path, document)
+    assert validate_configuration_data(document)["llamaServer"] == llama
+    _, revision = deployment.launch_snapshot()
+    deployment.save_paths(revision, {"modelsRoot": "../other-models"}, embedding={"device": "cpu"})
+    gateway = deployment.gateway_snapshot(document["gateway"])
+    deployment.save_gateway(document["gateway"], gateway["revision"], {**gateway["saved"], "maxModelRequestMiB": 128})
+    saved, _ = deployment.launch_snapshot()
+    assert saved["llamaServer"] == {**llama, "modelsRoot": "../other-models"}
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", "false", [], {}])
+def test_rejects_non_boolean_cpu_partition(value):
+    raw = json.loads((ROOT / "vastarmorai.json").read_bytes())
+    raw["llamaServer"]["partitionCpu"] = value
+    with pytest.raises(ValueError, match=r"llamaServer\.partitionCpu"):
+        validate_configuration_data(raw)
+
+
 def test_requires_embedding_settings_even_when_hybrid_is_off():
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw["materialsSync"]["hybrid"] = False
@@ -563,7 +591,7 @@ def test_gateway_capacity_defaults_apply_to_template_and_partial_settings(tmp_pa
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     defaults = {
-        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 8,
+        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 16,
         "modelRequestBodyTimeoutSeconds": 120, "enableCorsProxy": False,
     }
     for key, value in defaults.items():

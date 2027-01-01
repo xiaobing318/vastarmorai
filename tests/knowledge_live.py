@@ -63,7 +63,7 @@ def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = Fals
     with httpx.Client(base_url=origin, headers=headers, timeout=5, trust_env=False) as client:
         models = client.get("/models").raise_for_status().json()
         workers = loaded_workers(router, port, models)
-        _, pid, created = workers[model]
+        worker_port, pid, created = workers[model]
         props = client.get("/props", params={"model": model, "autoload": "false"}).raise_for_status().json()
     process = psutil.Process(pid)
     assert process.create_time() == created
@@ -102,7 +102,8 @@ def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = Fals
     modalities = props.get("modalities")
     return {"model": model, "aliasMatches": props["model_alias"] == model, "slots": props.get("total_slots"),
             "vision": modalities.get("vision") if isinstance(modalities, dict) else None,
-            "workerPid": pid, "budgets": flags, "defaults": limits, "levels": levels,
+            "workerPid": pid, "workerPort": worker_port, "workerStarted": created,
+            "budgets": flags, "defaults": limits, "levels": levels,
             "rejected": rejected, "valid": valid,
             "expected": expected, "expectedByStage": budgets, "observed": effort, "observedStage": actual_stage,
             "longestCompletedStreamSeconds": seconds,

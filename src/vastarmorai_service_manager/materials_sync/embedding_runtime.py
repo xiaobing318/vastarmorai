@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,11 +25,12 @@ from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import observe_cancelled, probe_embeddings, request_slots, router_request
 from vastarmorai_mcp_runtime.paths import checked_path
 
-from .. import lifecycle_gate, processes, state
+from .. import lifecycle_gate, model_cpu, processes, state
 from ..analytics_sampler import loaded_workers
 from ..resource_slots import index_slots
 from ..supervisor_shutdown import remaining
 from .embedding_capacity import EmbeddingCapacity
+from .joint_capacity import JointCapacity
 
 if TYPE_CHECKING:
     from ..config import LauncherConfig
@@ -211,12 +212,16 @@ class EmbeddingRuntime:
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        self.joint = JointCapacity()
         self._vision_lease: object | None = None
+        self._vision_revision: str | None = None
+        self._batch_revision: str | None = None
         self._capacity: EmbeddingCapacity | None = None
         self._knowledge_owner: object | None = None
         self._retiring = False
         self._knowledge = {}
-        self._knowledge_waiting = 0.0
+        self._knowledge_waiting = self._vision_waiting = 0.0
+        self._defer_batch = False
         self._indexed_revision = None
         self._image_retry = 0.0
         self._target: tuple[EmbeddingSettings, tuple[int, int, float]] | None = None
@@ -256,7 +261,6 @@ class EmbeddingRuntime:
 
     def _report(self, status: str, done: int, total: int, reason: str) -> None:
         with self._lock:
-            self._index_pending = status not in ("disabled", "ready", "unavailable")
             self.status = status
             self.progress = {"done": done, "total": total, "reason": reason}
 
@@ -266,6 +270,8 @@ class EmbeddingRuntime:
                         "_indexedRevision": self._indexed_revision,
                         "knowledgeIndex": dict(self._knowledge) or None, **self._details}
             capacity = self._capacity
+        if self.enabled:
+            snapshot["jointProgress"] = self.joint.snapshot()
         if capacity:
             snapshot["embeddingProgress"] = capacity.snapshot()
         return snapshot
@@ -320,17 +326,36 @@ class EmbeddingRuntime:
                 and not lifecycle_gate.maintenance_pending())
 
     def _business_idle(self, gate: IdleGate) -> bool:
-        return (self._allowed() and not self._writes.materials_busy
+        idle = (self._allowed() and not self._writes.materials_busy
                 and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
                 and self._allowed() and not self._writes.materials_busy)
+        if not idle:
+            self.joint.withdraw("embedding")
+        return idle
+
+    def _pin_batch(self, revision: str | None) -> None:
+        with self._lock:
+            self._batch_revision = revision
+            self._defer_batch = bool(revision and self._vision_waiting > time.monotonic())
+            self.joint.pin("embedding", revision)
+
+    def _index_turn(self) -> bool:
+        # Preparation and checking for an idle model need no compute credit.
+        # The two capacity controllers make the actual reservation atomically.
+        if self._retiring or self._defer_batch or self.joint.blocked():
+            return False
+        if self._vision_lease is None:
+            return True
+        if self._vision_revision and (not self._batch_revision or self._batch_revision == self._vision_revision):
+            return True
+        self._knowledge_waiting = time.monotonic() + 0.75
+        return False
 
     def _idle(self, gate: IdleGate) -> bool:
         if not self._business_idle(gate):
             return False
-        # Signal the active vision stream before the first chunk of a new index.
         with self._lock:
-            self._index_pending = True
-            return self._vision_lease is None
+            return self._index_turn()
 
     def _indexed(self, revision: str) -> None:
         with self._lock:
@@ -338,51 +363,61 @@ class EmbeddingRuntime:
 
     def vision_allowed(self, *, reserve: bool = False, background: bool = False, revision: str | None = None) -> bool:
         with self._lock:
-            if self._stop.is_set() or self._retiring:
+            if (self._stop.is_set() or self._retiring or self.joint.blocked() or self.status == "starting"
+                    or self.status == "waiting" and not self._digest):
                 return False
-            if (background and revision is not None and self.status == "ready"
-                    and self._indexed_revision != revision):
-                return False
-            if self._index_pending or self._knowledge_owner is not None:
-                return False
+            if background and revision is not None:
+                if self.status == "ready" and self._indexed_revision != revision:
+                    return False
+                if self._vision_revision and self._vision_revision != revision:
+                    return False
             if reserve:
+                shared = revision if background else None
                 if self._vision_lease is not None or self._knowledge_waiting > time.monotonic():
                     return False
+                if ((self._knowledge_owner is not None and not shared)
+                        or self._batch_revision and self._batch_revision != shared):
+                    # Give a waiting exclusive model probe a gap even if the
+                    # index can immediately start its next batch.
+                    self._vision_waiting = time.monotonic() + 1.25
+                    return False
+                self._vision_waiting = 0.0
                 self._vision_lease = _owner()
+                self._vision_revision = shared
+                self.joint.pin("vision", shared)
             return True
 
     def release_vision(self) -> None:
         with self._lock:
             if self._vision_lease is _owner():
                 self._vision_lease = None
+                self._vision_revision = None
+                self.joint.pin("vision", None)
 
-    def _await_vision_release(self) -> bool:
+    def _await_vision_release(self, *, retiring=False) -> bool:
         # During a retry, a visual turn might have started while the previous
         # generation was unavailable. Loading and probing are never calibrated
         # to overlap. The "starting" state already blocks additional turns.
         while self._allowed():
             with self._lock:
-                if self._vision_lease is None:
+                if self._vision_lease is None and (retiring or not self.joint.blocked()):
                     return True
             self._stop.wait(0.05)
         return False
 
-    def _advance_knowledge(self, index, gate: IdleGate) -> None:
-        if self.status != "ready" or not self._allowed():
-            return
+    def _advance_knowledge(self, index, gate: IdleGate, revision: str | None = None) -> bool:
+        if self.status not in ("ready", "building", "paused") or not self._allowed():
+            return False
         if not index.due():
-            gate.pause()
-            return
+            if self.status == "ready":
+                self.joint.withdraw("embedding")
+                gate.pause()
+            return False
         if not self._business_idle(gate):
-            return
+            return False
         with self._lock:
-            if self._knowledge_owner is not None or self._retiring:
-                return
-            if self._vision_lease is not None:
-                # Let an in-flight request finish. Reserve one turn between
-                # consecutive vision requests, expiring it if activity resumes.
-                self._knowledge_waiting = time.monotonic() + 0.75
-                return
+            if self._knowledge_owner is not None or not self._index_turn():
+                return False
             self._knowledge_waiting = 0.0
             self._knowledge_owner = owner = _owner()
 
@@ -390,10 +425,10 @@ class EmbeddingRuntime:
             if not self._business_idle(gate):
                 return False
             with self._lock:
-                return self._knowledge_owner is owner and self._vision_lease is None
+                return self._knowledge_owner is owner and self._index_turn()
 
         try:
-            index.advance(idle)
+            return index.advance(idle, batch_revision=self._pin_batch, expected_revision=revision)
         except Exception:
             # An interrupted transport may still have a live accelerator
             # request. Fence the managed generation before yielding its lease.
@@ -625,8 +660,12 @@ class EmbeddingRuntime:
                 execution = [settings.digest, preset.options, preset.profile,
                              [device.ini_options(), device.pci, device.totals, device.targets, device.fingerprint]
                              if device else None]
+                if cpu := model_cpu.binding(manager):
+                    execution.append(cpu)
                 binding = hashlib.sha256(json.dumps(execution, sort_keys=True).encode()).hexdigest()
-                capacity = EmbeddingCapacity(config.path, binding, device, preset, settings, worker, gate, self.log)
+                settings = replace(settings, worker_port=worker[0], worker_pid=worker[1], worker_started=worker[2])
+                capacity = EmbeddingCapacity(config.path, binding, device, preset, settings, worker, gate,
+                                             self.log, joint=self.joint, cpus=model_cpu.assigned(manager, "embedding"))
                 self.log.debug("materials-embedding-capacity pid=%d binding=%s", settings.pid, binding)
                 self._placement(preset.name, label, settings.dimensions, reason, binding)
                 state.write_json(descriptor, {k: v for k, v in asdict(settings).items() if v is not None})
@@ -654,8 +693,10 @@ class EmbeddingRuntime:
                     try:
                         run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
                                   self._report, lambda: self._idle(gate), log=self.log,
-                                  monitor=lambda: self._advance_knowledge(knowledge, gate),
-                                  parallelism=capacity, indexed_revision=self._indexed)
+                                  monitor=lambda revision: self._advance_knowledge(knowledge, gate, revision),
+                                  readers_ready=gate.readers_ready,
+                                  parallelism=capacity, indexed_revision=self._indexed,
+                                  batch_revision=self._pin_batch)
                     finally:
                         # Fence consumers before waiting for a pending health probe.
                         self._revoke(descriptor)
@@ -680,6 +721,7 @@ class EmbeddingRuntime:
                     if child is not None:
                         self._report("unavailable", self.progress["done"], self.progress["total"],
                                      "正在回收嵌入进程")
+                    self._await_vision_release(retiring=True)
                     self._retire(child)
                     with self._lock:
                         self._digest = ""
@@ -691,6 +733,9 @@ class EmbeddingRuntime:
             self._retiring = True
             self._target = None
             self._capacity = None
+            self._batch_revision = None
+            self.joint.pin("embedding", None)
+            self.joint.clear("embedding")
         if descriptor.exists():
             state.write_json(descriptor, {})
 
@@ -701,6 +746,7 @@ class EmbeddingRuntime:
         while not self._stop.is_set():
             try:
                 self._manager.admin_command("_embedding", "", {})
+                self.joint.retired("embedding")
                 if child is not None:
                     self.log.debug("materials-index retired monotonic_ns=%d pid=%d",
                                    time.monotonic_ns(), child.record["pid"])
@@ -714,6 +760,7 @@ class EmbeddingRuntime:
 
     def begin_stop(self) -> None:
         self._stop.set()
+        self.joint.withdraw("embedding")
 
     def stop(self, deadline: float | None = None) -> None:
         self.begin_stop()

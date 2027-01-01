@@ -153,11 +153,7 @@
         <p>{t('已报告 / 空闲槽位', 'Reporting / idle slots')} {measure(live?.idleReportedSlots)} / {measure(idle)}</p>
         <p>{t('原生序列历史高水位', 'Native sequence high-water mark')} {measure(native?.highWater, ' tokens')}</p>
         <dl class="res-queue">
-          {#if embedding && !known(live?.liveActive) && known(native?.active)}
-            <div><dt>{t('原生处理中', 'Native active')}</dt><dd>{measure(native.active)}</dd></div>
-          {:else}
-            <div><dt>{t('处理中', 'Active')}</dt><dd>{measure(live?.liveActive)}</dd></div>
-          {/if}
+          <div><dt>{t('原生处理中', 'Native active')}</dt><dd>{measure(native?.active)}</dd></div>
           <div><dt>{t('原生排队', 'Native queued')}</dt><dd>{measure(native?.queued)}</dd></div>
           <div><dt>{t('槽位', 'Slots')}</dt><dd>{measure(model.slots)}</dd></div>
         </dl>

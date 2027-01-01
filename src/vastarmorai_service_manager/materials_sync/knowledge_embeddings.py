@@ -22,7 +22,8 @@ from ..request_gate import Writes
 from . import vector_cache
 from .embedding_capacity import Deferred
 from .embeddings import (
-    InferenceFailed, Parallelism, _Pause, _background_timeout, _commit, _sending, _text_batch, _wave, _width,
+    BatchRevision, InferenceFailed, Parallelism, _Pause, _background_timeout, _commit, _pin, _receipt, _sending,
+    _text_batch, _wave, _width,
 )
 from .repository import Repository
 
@@ -131,6 +132,8 @@ class KnowledgeIndex:
         self._refresh = False
 
     def _prepare(self) -> None:
+        # A pause while replacing the cursor must leave the rebuild due.
+        self._refresh = True
         source = self.repository.snapshot()
         self.items = source.knowledge
         self.official = build_snapshot(source).official if source.official else {}
@@ -140,7 +143,6 @@ class KnowledgeIndex:
                                for item in source.values() for part in item["fragments"])
         self._access = self._permits(revision) if self._has_images else pixel_access.NONE
         self._check_after = time.monotonic() + 1
-        self._refresh = False
         plan = vectors.plan(revision, self.items, self.settings, official=self.official, permits=self._access)
         self.target, self.images = plan.target, plan.images
         self.official_keys = {key for key, (owner, _) in self.images.items() if owner in self.official}
@@ -168,6 +170,7 @@ class KnowledgeIndex:
             self.pending.extend(key for key in self.images if key not in reusable)
         elif self.images:
             self.progress["reason"] = "嵌入服务未提供视觉能力，保留文字索引"
+        self._refresh = False
         self.report(dict(self.progress))
 
     def due(self) -> bool:
@@ -193,20 +196,30 @@ class KnowledgeIndex:
         return (not self.cancelled() and idle() and self.repository.head().revision == self.revision
                 and not (writes.draining or writes.closed or writes.materials_busy) and not self.cancelled())
 
-    def _store(self, key: str, vector: Vector) -> None:
-        # The index thread alone advances the ordered cursor and touches SQLite.
+    def _done(self) -> int:
+        return self.progress["imageDone"] + self.progress["textDone"] + self.progress.get("officialImageDone", 0)
+
+    def _store(self, keys: list[str], rows: list[Vector], batch: int, *, request: int | None = None) -> None:
+        # The index thread alone advances the ordered cursor, after the whole
+        # text batch or one independently authorised picture has committed.
+        if keys != list(islice(self.pending, len(keys))):
+            raise ValueError("向量提交顺序与待处理资料不一致")
         with _commit(self.repository, self.revision, self.writes, self.cancelled):
-            if key in self.images:
+            if keys[0] in self.images:
+                key, = keys
+                vector, = rows
                 self._authorize()
-            vector_cache.put(self.path, self.target, self.generation, key, vector)
-            self.pending.popleft()
-            field = "imageDone" if key in self.images else "textDone"
-            if key in self.official_keys:
-                field = "officialImageDone"
-            self.progress[field] += 1
-            done = (self.progress["imageDone"] + self.progress["textDone"]
-                    + self.progress.get("officialImageDone", 0))
-            if done == len(self.target.prompts):
+                vector_cache.put(self.path, self.target, self.generation, key, vector)
+                field = "officialImageDone" if key in self.official_keys else "imageDone"
+            else:
+                vector_cache.put_many(self.path, self.target, self.generation, zip(keys, rows, strict=True))
+                field = "textDone"
+            _receipt(self.log, self.settings.pid, batch, self.revision, keys,
+                     source="official" if field == "officialImageDone" else "knowledge", request=request)
+            for _ in keys:
+                self.pending.popleft()
+            self.progress[field] += len(keys)
+            if self._done() == len(self.target.prompts):
                 self.stamp = vector_cache.finish(self.path, self.target, self.generation)
                 self.progress["reason"] = ""
 
@@ -217,10 +230,9 @@ class KnowledgeIndex:
         if not self._admitted(idle):
             raise _Pause
         del keys[_width(self.parallelism, len(keys)):]
-        rows = _text_batch(self.settings, [self.target.prompts[k] for k in keys], client.request_embeddings,
-                           self.parallelism, self.cancelled, self.log, source="knowledge")
-        for key, vector in zip(keys, rows, strict=True):
-            self._store(key, vector)
+        batch, rows = _text_batch(self.settings, [self.target.prompts[k] for k in keys], client.request_embeddings,
+                                  self.parallelism, self.cancelled, self.log, source="knowledge")
+        self._store(keys, rows, batch)
 
     def _pictures(self, idle: Callable[[], bool]) -> None:
         if time.monotonic() < self.image_retry:
@@ -257,20 +269,23 @@ class KnowledgeIndex:
         rows = deque()
         if images:
             with _wave(self.parallelism, len(images)):
-                rows.extend(self._infer_images(images))
+                wave = time.monotonic_ns()
+                rows.extend(enumerate(self._infer_images(images, wave)))
         self._authorize()
         for key, png in views:
             if png is None:
                 self.pending.popleft()
                 self.progress["reason"] = "部分图像无法读取，稍后重试"
-            elif not rows:
+                continue
+            if not rows:
                 break
-            elif isinstance(vector := rows.popleft(), Deferred):
+            request, vector = rows.popleft()
+            if isinstance(vector, Deferred):
                 # This sender lost its grant before the socket write. Keep its
                 # key and still publish successful siblings in cursor order.
                 self.pending.rotate(-1)
             elif vector is not None:
-                self._store(key, vector)
+                self._store([key], [vector], wave, request=request)
             else:
                 self.pending.rotate(-1)
                 self.retry = time.monotonic() + 30
@@ -281,8 +296,7 @@ class KnowledgeIndex:
             self._refresh = True
             raise _Pause
 
-    def _infer_images(self, images: list[bytes]) -> list[Vector | Deferred | None]:
-        wave = time.monotonic_ns()
+    def _infer_images(self, images: list[bytes], wave: int) -> list[Vector | Deferred | None]:
         count = len(images)
         self.log.debug("materials-index dispatch monotonic_ns=%d kind=image count=%d", wave, count)
 
@@ -351,20 +365,23 @@ class KnowledgeIndex:
         self.log.debug("materials-index complete monotonic_ns=%d kind=image count=%d", time.monotonic_ns(), count)
         return rows
 
-    def advance(self, idle: Callable[[], bool]) -> None:
-        """Return the reservation after one image wave or a short burst of text."""
+    def advance(self, idle: Callable[[], bool], *, batch_revision: BatchRevision = None,
+                expected_revision: str | None = None) -> bool:
+        """Run one batch. Request a prompt recheck only after progress with work left."""
         try:
             if self._refresh or self.repository.head().revision != self.revision or not self.pending:
                 self._prepare()
-            started = time.monotonic()
-            while self.pending and time.monotonic() < started + 0.35:
-                if self.pending[0] in self.images:
-                    if not self._admitted(idle):
-                        return
-                    self._pictures(idle)
-                    self.report(dict(self.progress))
-                    break
-                self._texts(idle)
+            if expected_revision is not None and expected_revision != self.revision:
+                return False
+            before = self._done()
+            if self.pending:
+                with _pin(batch_revision, self.revision):
+                    if self.pending[0] in self.images:
+                        if not self._admitted(idle):
+                            return False
+                        self._pictures(idle)
+                    else:
+                        self._texts(idle)
                 self.report(dict(self.progress))
             if not self.pending:
                 self.items = self.images = self.official = {}
@@ -373,10 +390,13 @@ class KnowledgeIndex:
                 if self.progress["reason"] and self.settings.vision:
                     self.retry = time.monotonic() + 60
                     self.revision = ""
+            return bool(self.pending) and self._done() > before and time.monotonic() >= self.retry
         except _Pause:
-            return
+            return False
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:
             self.report({"revision": "", "textDone": 0, "textTotal": 0, "imageDone": 0, "imageTotal": 0,
                          "reason": f"资料向量缓存暂不可用，稍后重试 ({type(exc).__name__})"})
             self.retry = time.monotonic() + 30
             self.revision = ""
+            self._refresh = False
+            return False

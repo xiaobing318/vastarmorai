@@ -13,7 +13,7 @@ from vastarmorai_service_manager import state
 
 
 MODELS = {
-    "Qwen3.8-27B": ("131072", "mmproj-F16.gguf", "draft-mtp", "3"),
+    "Qwen3.8-27B": ("262144", "mmproj-F16.gguf", "draft-mtp", "3"),
     "Qwen4-35B-A3B": ("524288", "mmproj-F32.gguf", "draft-mtp", "1"),
     "Muse-Glimmer-1.5-30B": ("131072", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "draft-dflash2", "7"),
 }

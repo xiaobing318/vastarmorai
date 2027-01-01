@@ -17,6 +17,7 @@ from . import knowledge_images, official_understanding, vision_model
 from .catalog import StaleRevision
 from .pipeline.readers import cpu
 from .vision import _Pause, _Unreleased
+from .vision_dispatch import producer_tasks
 
 
 _SINGLE = "审查这幅资料画面是否适合向互联网上任何访客原样展示。它可能是整页总览或原像素局部。"
@@ -134,7 +135,7 @@ class PublicReviewWorker:
                 return "retry"
 
         # Drain every sibling before interpreting a failure or a foreground pause.
-        results = await asyncio.gather(*(review(request) for request in requests), return_exceptions=True)
+        results = await asyncio.gather(*producer_tasks(review(request) for request in requests), return_exceptions=True)
         if any(isinstance(value, _Unreleased) for value in results):
             raise _Unreleased
         for error in results:

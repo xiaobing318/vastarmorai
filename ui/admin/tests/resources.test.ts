@@ -405,10 +405,17 @@ test('model cards distinguish live, settled and passive data including zero, los
   const live = card({});
   assert.match(live, /Live busy slots.*2 \/ 8/s);
   assert.doesNotMatch(live, /Foreground demand/);
-  const pressure = { parallelForeground: 3, parallelBudget: 3, parallelActive: 6, parallelBatch: 6 };
+  const pressure = { parallelForeground: 3, parallelBudget: 5, parallelActive: 6, parallelBatch: 6 };
   const draining = card({role: 'embedding'}, 100, pressure);
-  assert.match(draining, /Live busy slots.*2 \/ 8.*Foreground demand.*3.*Background limit.*3.*Background in flight.*6.*Last batch inputs.*6/s);
+  assert.match(draining, /Live busy slots.*2 \/ 8.*Foreground demand.*3.*Background limit.*5.*Background in flight.*6.*Last batch inputs.*6/s);
   assert.doesNotMatch(draining, /Foreground waiting/);
+  const batch = {candidates: 10, compatible: 7, preparedWidth: 6, width: 6, parallelSubmitted: 4};
+  const busy = card({active: 8}, 100, {...pressure, ...batch});
+  assert.match(busy, /Live busy slots.*2 \/ 8.*Candidates \/ compatible \/ capacity.*10 \/ 7 \/ 6.*Last batch width.*6/s);
+  assert.match(busy, /Background in flight.*6.*Submitted in flight.*4.*Native active.*8.*Native queued.*2/s);
+  assert.match(card({}, 100, {candidates: 0}), /Candidates \/ compatible \/ capacity.*0 \/ — \/ —/s);
+  assert.doesNotMatch(card({role: 'embedding'}, 100, batch), /Candidates|Submitted in flight|Last batch width/);
+  assert.doesNotMatch(card({}, 100, batch, true), /Candidates|Submitted in flight|Last batch width/);
   assert.match(card({}, 100, {...pressure, parallelForegroundWaiting: 0}), /gateway slot assignment.*Foreground waiting.*0/s);
   assert.match(card({role: 'embedding'}, 100, {...pressure, parallelForegroundWaiting: 2}),
     /batched or sent.*Foreground waiting.*2/s);
@@ -441,7 +448,7 @@ test('model cards distinguish live, settled and passive data including zero, los
   const embedding = {...worker, role: 'embedding', promptTps: 78, livePromptTps: 6} as const;
   const active = card(embedding);
   assert.match(active, /Input throughput.*78 tok\/s.*Active slot input rate.*6 tok\/s.*7,500.*10,000.*75%/s);
-  assert.match(active, /Native sequence high-water mark.*1,234 tokens.*Active.*2.*Native queued.*2.*Slots.*8/s);
+  assert.match(active, /Native sequence high-water mark.*1,234 tokens.*Native active.*—.*Native queued.*2.*Slots.*8/s);
   assert.doesNotMatch(active, /generation throughput|generation average|43.5 tok\/s|15 tok\/s/i);
   const short = card({...embedding, liveStatus: 'partial', livePromptTps: null, liveActive: 0, liveUsed: 0});
   assert.match(short, /Input throughput.*78 tok\/s.*Active slot input rate.*—.*0%/s);

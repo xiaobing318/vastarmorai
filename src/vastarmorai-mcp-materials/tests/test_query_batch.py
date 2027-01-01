@@ -4,10 +4,12 @@ from dataclasses import asdict, replace
 import json
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from vastarmorai_mcp_materials import embedding_client, query_batch, retrieval, semantic_activity
+from vastarmorai_mcp_materials import embedding_client, query_batch, records, retrieval, semantic_activity
 from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings
 from vastarmorai_mcp_runtime.activity import BusinessActivity
 
@@ -73,6 +75,10 @@ def test_concurrent_queries_share_transport_not_vectors(service, monkeypatch, co
     rows = _queries(model, settings, count, send, activity=activity)
     prompts, = submissions
     assert len(prompts) == count
+    calls = [report["calls"][0] for _, report in rows]
+    owner, = [call for call in calls if call["batchRow"] == 0]
+    assert {call["batchId"] for call in calls} == {owner["demandSequence"]}
+    assert {call["physicalDeadlineNs"] for call in calls} == {min(call["deadlineNs"] for call in calls)}
     stamps = set()
     for i, (vector, report) in enumerate(rows):
         assert vector == retrieval.checked_vector([i + 1, 1])
@@ -182,3 +188,92 @@ def test_individual_send_only_releases_its_own_waiter(service):
     assert sample["embeddingDemand"] == sample["embeddingWaiting"] == 1
     activity.demand(-1, ticket=other)
     assert activity.snapshot()["embeddingWaiting"] == 0
+
+
+@pytest.mark.parametrize("mode,outer,expected,status", [
+    ("busy", 4, 2.0, "busy"), ("busy", .4, .4, "busy"), ("idle", 4, .25, "idle"),
+    ("queued", 4, 2.0, "busy"),
+    ("late", 4, .25, "unknown"), ("error", 4, .25, "unknown"), ("error", .04, .04, "unknown"),
+])
+def test_one_bounded_probe_before_all_queries(service, monkeypatch, mode, outer, expected, status):
+    model = replace(service[0], worker_pid=457, worker_port=4321, worker_started=2.0)
+    activity = BusinessActivity(role="embedding")
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9))
+    monkeypatch.setattr(records, "monotonic", clock.monotonic)
+    monkeypatch.setattr(semantic_activity, "time", clock)
+    monkeypatch.setattr(embedding_client, "check_generation", lambda _: None)
+
+    def probe(settings, deadline):
+        nonlocal now
+        assert settings == model and activity.snapshot()["embeddingWaiting"] == 1
+        assert deadline == pytest.approx(100 + min(.05, outer))
+        now += .051 if mode == "late" else .01
+        if mode == "error":
+            raise ConnectionError
+        return (0, 2) if mode == "queued" else (0 if mode == "idle" else 3, 0)
+
+    def send(settings, prompts, *, timeout):
+        nonlocal now
+        assert timeout == pytest.approx(100 + expected - now)
+        now += .001
+        return [retrieval.checked_vector([1, 0])]
+
+    probe = Mock(side_effect=probe)
+    monkeypatch.setattr(embedding_client, "resident_pressure", probe)
+    budget = records._SemanticBudget(outer=now + outer)
+    with semantic_activity.capture(activity, budget=budget) as trace:
+        for _ in range(2):
+            attempt = semantic_activity.SemanticAttempt(records._SemanticBudget())
+            attempt.request(send, model, "检索")
+            attempt.accept(1, ["result"])
+    assert probe.call_count == 1 and trace.report()["status"] == "scored"
+    assert [call["probeStatus"] for call in trace.calls] == [status, "shared"]
+    assert {call["deadlineNs"] for call in trace.calls} == {int((100 + expected) * 1e9)}
+    assert {call["originalDeadlineNs"] for call in trace.calls} == {round((100 + min(.25, outer)) * 1e9)}
+    first, second = trace.calls
+    for key in ("probeStartNs", "probeEndNs", "processing", "deferred", "probeResult"):
+        assert first[key] == second[key]
+    assert first["probeEndNs"] - first["probeStartNs"] == first["probeNs"] and not second["probeNs"]
+    assert first["probeResult"] == status
+    if status == "unknown":
+        assert first["processing"] is first["deferred"] is None
+    else:
+        assert (first["processing"], first["deferred"]) == dict(
+            queued=(0, 2), idle=(0, 0), busy=(3, 0))[mode]
+        assert first["probeNs"] < 50_000_000 and first["probeEndNs"] < first["originalDeadlineNs"]
+    assert not activity.snapshot()["embeddingDemand"] and not activity.snapshot()["embeddingWaiting"]
+
+
+def test_worker_replaced_after_busy_probe_releases_demand(service, monkeypatch):
+    model = replace(service[0], worker_pid=457, worker_port=4321, worker_started=2.0)
+    activity = BusinessActivity(role="embedding")
+    monkeypatch.setattr(embedding_client, "resident_pressure", Mock(side_effect=embedding_client.GenerationChanged))
+    send = Mock()
+    with semantic_activity.capture(activity) as trace, pytest.raises(ConnectionError):
+        semantic_activity.SemanticAttempt(records._SemanticBudget()).request(send, model, "检索")
+    assert not send.called and trace.report()["status"] == "fallback"
+    assert not activity.snapshot()["embeddingWaiting"] and not activity.snapshot()["embeddingDemand"]
+
+
+def test_outer_deadline_during_probe_prevents_inference(service, monkeypatch):
+    model = replace(service[0], worker_pid=457, worker_port=4321, worker_started=2.0)
+    activity = BusinessActivity(role="embedding")
+    now = 100.0
+
+    def probe(_, deadline):
+        nonlocal now
+        assert deadline == 100.01
+        now += .011
+        return 1, 0
+
+    monkeypatch.setattr(records, "monotonic", lambda: now)
+    monkeypatch.setattr(semantic_activity, "time",
+                        SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: round(now * 1e9)))
+    monkeypatch.setattr(embedding_client, "check_generation", lambda _: None)
+    monkeypatch.setattr(embedding_client, "resident_pressure", probe)
+    send = Mock()
+    with semantic_activity.capture(activity) as trace, pytest.raises(TimeoutError):
+        semantic_activity.SemanticAttempt(records._SemanticBudget(outer=100.01)).request(send, model, "检索")
+    assert not send.called and trace.report()["status"] == "timeout"
+    assert not activity.snapshot()["embeddingWaiting"] and not activity.snapshot()["embeddingDemand"]

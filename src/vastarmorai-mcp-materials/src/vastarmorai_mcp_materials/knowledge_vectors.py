@@ -20,6 +20,7 @@ from . import database, embedding_client, knowledge_metrics as metrics, preview_
 from . import pixel_access, retrieval, vector_store as store
 from .config import EmbeddingSettings, MaterialSettings, current_embedding
 from .fragment_scope import frame_key, safety_blocks, searchable, serving_copy, unavailable_frames
+from .records import _SemanticBudget
 from .semantic_activity import SemanticAttempt
 
 CHANNELS = ("original", "copy", "image")
@@ -339,8 +340,10 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
     """Score the best matching channel per eligible fragment without requiring shared words."""
     if not candidates or settings.database is None:
         return {}
-    deadline = time.monotonic() + 0.45
-    attempt = SemanticAttempt(deadline)
+    attempt = SemanticAttempt(_SemanticBudget(0.45))
+    deadline = attempt.budget.deadline
+    if time.monotonic() >= deadline:
+        return {}
     try:
         embedding = current_embedding(settings)
         if not embedding or database.head(settings.database).revision != revision:
@@ -376,6 +379,7 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
             return {}
         prompt = retrieval.query_prompt(query, embedding)
         vector = attempt.request(embedding_client.request_embeddings, embedding, prompt)
+        deadline = attempt.budget.deadline
         scores = {}
         values = retrieval.vector_scores(vector, vectors, vectors, deadline=deadline)
         scored = len(values)

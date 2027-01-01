@@ -80,6 +80,9 @@ class EmbeddingSettings:
     background_timeout_seconds: int = 2
     parallel: int | None = None  # Live model capacity, independent of the vector cache key.
     query_batch_tokens: int | None = None
+    worker_port: int | None = None
+    worker_pid: int | None = None
+    worker_started: float | None = None
 
     @property
     def image_threshold(self) -> float:
@@ -94,6 +97,12 @@ class EmbeddingSettings:
                 or type(self.pid) is not int or self.pid <= 0
                 or type(self.started) not in (float, int) or not 0 < self.started <= sys.float_info.max):
             raise ValueError("无效的受管嵌入服务身份")
+        if any(v is not None for v in (self.worker_port, self.worker_pid, self.worker_started)) and (
+                type(self.worker_port) is not int or not 0 < self.worker_port < 65536 or self.worker_port == self.port
+                or type(self.worker_pid) is not int or self.worker_pid <= 0 or self.worker_pid == self.pid
+                or type(self.worker_started) not in (float, int)
+                or not self.started <= self.worker_started <= sys.float_info.max):
+            raise ValueError("无效的驻留嵌入模型进程身份")
         key = Path(self.api_key_file) if isinstance(self.api_key_file, str) else Path()
         if (not key.is_absolute() or ".." in key.parts
                 or not re.fullmatch(r"materials-embedding-[a-f0-9]{16}\.key", key.name)):

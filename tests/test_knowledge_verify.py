@@ -22,6 +22,7 @@ from tests.evidence_fixtures import reviewed
 from tests.fixtures.manual_verification import NAME, _public, manager, channel
 from vastarmorai_mcp_materials import database, knowledge_metrics as metrics, knowledge_verify as client
 from vastarmorai_service_manager.materials_sync import knowledge_store, knowledge_verify as server
+from vastarmorai_service_manager.materials_sync.vision_model import complete as model_complete
 
 FACTS = ["运行环境 Ubuntu。", "测试环境使用双卡。"]
 ENTRY = {"id": "a" * 32, "name": "private.txt", "restriction": "", "fragments": [
@@ -249,12 +250,178 @@ async def test_switch_during_foreground_check_cancels_and_releases(channel, mana
     manager.materials_sync.embedding.release_vision()
 
 
-async def test_release_failure_stops_future_inference(channel, manager):
+async def test_release_failure_stops_future_inference(channel, manager, monkeypatch):
+    embedding = manager.materials_sync.embedding
+    assert not embedding.joint.blocked()
     server.model.released.side_effect = TimeoutError
     assert await channel() is None
     assert manager.materials_sync.vision.unreleased
+    assert embedding.joint.blocked() and not embedding._index_turn()
+    assert embedding.joint.reserve("embedding", 1, None) is None
+    monkeypatch.setattr(embedding, "_allowed", Mock(side_effect=[True, False]))
+    assert not embedding._await_vision_release()
     assert await channel() is None
     server.model.complete.assert_awaited_once()
+
+
+@pytest.fixture
+def reader_lease(manager, monkeypatch):
+    """Connect the real reader and gateway lease handlers with an in-memory transport."""
+    from vastarmorai_service_manager import session_live_ipc
+    from vastarmorai_service_manager.gateway_priority import InferenceHandoff
+    from vastarmorai_service_manager.materials_sync import activity
+    from vastarmorai_service_manager.request_gate import Writes
+
+    manager.preparation = SimpleNamespace(writes=Writes())
+    manager._live_key = "fixture"
+    scheduler = manager.materials_sync
+    scheduler.vision.target = SimpleNamespace(name="fixture")
+    endpoint = SimpleNamespace(host="127.0.0.1", port=1, record=dict)
+    monkeypatch.setattr(activity, "_targets", lambda _: (1, (endpoint,)))
+    handoff = InferenceHandoff()
+
+    async def exchange(*, lease):
+        return dict(routeGeneration=1, **handoff.lease(0, lease))
+
+    peer = SimpleNamespace(business_activity=AsyncMock(side_effect=exchange), close=AsyncMock())
+    monkeypatch.setattr(session_live_ipc, "LivePeer", lambda *args: peer)
+    server.model.slots.return_value = {0: False, 1: False}
+
+    def infer(budget=10):
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        public = _public(knowledge_store.entry.return_value)
+        payload = {"query": "核读", "revision": "rev", "index": 0, "stamp": public["stamp"],
+                   "facts": public["fragments"][0]["factRefs"], "id": ENTRY["id"],
+                   "deadline": time.monotonic() + budget}
+        return server._infer(manager, request, payload, NAME, 1)
+
+    return infer, handoff, peer
+
+
+@pytest.mark.parametrize("outcome", ["changed", "error", "timeout", "cancel"])
+async def test_invalid_reader_before_send_preserves_wave_until_fresh_grant(manager, reader_lease, outcome):
+    from vastarmorai_service_manager.materials_sync.slot_leases import pool
+
+    infer, handoff, peer = reader_lease
+    grant = dict(pool("fixture", (1, 2, 3.0), 8, range(8)), width=6)
+    handoff.lease(1, grant)
+    busy = handoff.slots.snapshot()["backgroundSlots"]
+    assert busy == [7, 6, 5, 4, 3, 2]
+    for slot in busy:
+        assert handoff.lease(1, {"authorize": slot})["authorizedNs"]
+    server.model.slots.return_value = {slot: slot in busy for slot in range(8)}
+    started = asyncio.Event()
+
+    async def resident(_):
+        if not handoff.slots.snapshot()["foregroundSlots"]:
+            return 1, 2, 3.0
+        if outcome == "changed":
+            return 1, 2, 4.0
+        if outcome == "error":
+            raise OSError
+        started.set()
+        await asyncio.Event().wait()
+
+    server.model.resident.side_effect = resident
+    task = asyncio.create_task(infer(5.4 if outcome == "timeout" else 10))
+    if outcome == "changed":
+        assert await task is None
+    else:
+        if outcome == "cancel":
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+        with pytest.raises({"cancel": asyncio.CancelledError, "timeout": TimeoutError, "error": OSError}[outcome]):
+            await task
+    peer.close.assert_awaited_once()
+    server.model.complete.assert_not_awaited()
+    server.model.released.assert_not_awaited()
+    invalidated = outcome != "cancel"
+    returned = peer.business_activity.await_args.kwargs["lease"]
+    assert "abandon" not in returned and returned.get("invalidate", False) == invalidated
+    state = handoff.slots.snapshot()
+    assert state["leaseWave"] == 1 and state["backgroundSlots"] == busy
+    assert handoff.slots._authorized == set(busy)
+    assert state["mainDrain"] == invalidated and not state["foregroundSlots"] and not state["mainDemand"]
+    assert not manager.materials_sync.vision.unreleased and not manager.materials_sync.embedding.joint.blocked()
+    ticket = time.monotonic_ns()
+    snapshot = pool("fixture", (1, 2, 3.0), 8, [0, 1])
+    assert handoff.lease(0, dict(snapshot, verify=ticket))["verifySlot"] == (-1 if invalidated else 0)
+    handoff.lease(0, {"verify": -ticket})
+    handoff.observe(-1)
+    assert not handoff.slots.snapshot()["mainDrain"]
+    handoff.lease(2, dict(grant, free=[0, 1]))
+    assert not handoff.slots.snapshot()["backgroundSlots"]
+    if outcome == "changed":
+        grant["worker"] = [1, 2, 4.0]
+    renewed = time.monotonic_ns()
+    handoff.lease(renewed, grant)
+    assert handoff.slots.snapshot()["backgroundSlots"] == busy
+    assert handoff.lease(renewed, {"authorize": 7})["authorizedNs"]
+
+
+async def test_reader_cancelled_during_image_encoding_needs_no_native_release(manager, reader_lease, monkeypatch):
+    infer, handoff, peer = reader_lease
+    entered = asyncio.Event()
+    client = SimpleNamespace(params={"model": "fixture"}, stream=Mock())
+    png = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (1).to_bytes(4, "big") * 2
+
+    async def encoding(prepare):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def visual(_, slot, prompt, image, **options):
+        return await model_complete(client, slot, prompt, png, **options)
+
+    monkeypatch.setattr(server.model, "asyncio", SimpleNamespace(to_thread=encoding))
+    monkeypatch.setattr(server.model, "complete", visual)
+    task = asyncio.create_task(infer())
+    await asyncio.wait_for(entered.wait(), 1)
+    assert handoff.slots.snapshot()["foregroundSlots"] == [0]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client.stream.assert_not_called()
+    server.model.released.assert_not_awaited()
+    assert peer.business_activity.await_args.kwargs["lease"].keys() == {"verify"}
+    assert not handoff.slots.snapshot()["mainDemand"] and not handoff.slots.snapshot()["mainDrain"]
+    assert not manager.materials_sync.vision.unreleased and not manager.materials_sync.embedding.joint.blocked()
+
+
+@pytest.mark.parametrize("outcome", ["same-worker", "finished", "timeout", "cancel"])
+async def test_reader_lease_rejects_idle_slot_from_replacement_worker(manager, reader_lease, outcome):
+    scheduler = manager.materials_sync
+    infer, handoff, peer = reader_lease
+    started = asyncio.Event()
+
+    async def slow(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def idle(client, slot):
+        assert slot == 0 and handoff.slots.snapshot()["foregroundSlots"] == [0]
+        if outcome != "same-worker":
+            server.model.resident.return_value = (1, 2, 4.0)
+
+    server.model.released.side_effect = idle
+    if outcome in ("cancel", "timeout"):
+        server.model.complete.side_effect = slow
+    task = asyncio.create_task(infer(5.4 if outcome == "timeout" else 10))
+    if outcome in ("cancel", "timeout"):
+        await asyncio.wait_for(started.wait(), 1)
+        if outcome == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else TimeoutError):
+            await task
+    else:
+        assert await task == ([1] if outcome == "same-worker" else None)
+    server.model.released.assert_awaited_once()
+    peer.close.assert_awaited_once()
+    first, last = (call.kwargs["lease"] for call in peer.business_activity.await_args_list)
+    assert first["verify"] == -last["verify"]
+    abandoned = outcome != "same-worker"
+    assert last.get("abandon", False) == abandoned
+    assert scheduler.vision.unreleased == scheduler.embedding.joint.blocked() == abandoned
+    assert handoff.slots.snapshot()["mainDrain"] == abandoned
 
 
 async def test_inference_timeout_still_checks_release(manager):

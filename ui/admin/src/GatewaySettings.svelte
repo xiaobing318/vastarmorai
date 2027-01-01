@@ -17,13 +17,13 @@
     },
     {
       key: 'maxConcurrentModelRequests', title: t('最大并发模型请求', 'Concurrent requests'), unit: t('路', 'requests'),
-      hint: t('提高上限可同时接收更多请求。实际推理能力仍受模型配置限制。',
-        'A higher limit admits more requests at once. Model settings still limit inference throughput.'),
+      hint: t('网关同时受理的普通模型请求数。模型槽位忙时，已受理的请求可以排队。网关名额用完后，新请求返回 HTTP 429。',
+        'The gateway admits this many ordinary model requests at once. Accepted requests may queue for a model slot. Once the gateway limit is reached, new requests receive HTTP 429.'),
     },
     {
       key: 'modelRequestBodyTimeoutSeconds', title: t('请求正文读取时间', 'Upload timeout'), unit: t('秒', 'seconds'),
       hint: t('网关等待完整正文的最长时间。调大后适合慢速上传，也会延长并发名额的占用。',
-        'How long the gateway waits for the full body. Longer timeouts allow slower uploads but hold slots longer.'),
+        'How long the gateway waits for the full body. Longer timeouts allow slower uploads but hold gateway capacity longer.'),
     },
   ] as const);
   let data = $state.raw<GatewaySnapshot | null>(null);

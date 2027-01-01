@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -76,6 +76,7 @@ class _Inference:
     observe: Callable[[str], None] | None = None
     outbound: Callable[[str, str], None] | None = None
     execution: Execution | None = None
+    authorize: Callable[[], Awaitable[None]] | None = None
 
 
 _INFERENCE = ContextVar("materials_inference", default=None)
@@ -248,11 +249,12 @@ async def capabilities(client: httpx.AsyncClient, visual: bool, parallel: int) -
 
 def reasoning(level: str | Execution, started: Callable[[], None] | None = None, *,
               observe: Callable[[str], None] | None = None,
-              outbound: Callable[[str, str], None] | None = None):
+              outbound: Callable[[str, str], None] | None = None,
+              authorize: Callable[[], Awaitable[None]] | None = None):
     """Scope the admitted policy and observers to this task, including its image requests."""
     if isinstance(level, Execution):
-        return _INFERENCE.set(_Inference(level.effort, started, observe, outbound, level))
-    return _INFERENCE.set(_Inference(level, started, observe, outbound))
+        return _INFERENCE.set(_Inference(level.effort, started, observe, outbound, level, authorize))
+    return _INFERENCE.set(_Inference(level, started, observe, outbound, authorize=authorize))
 
 
 class SlowTrailer(TimeoutError):
@@ -348,8 +350,10 @@ async def transcribe(client: httpx.AsyncClient, image: str, slot: int) -> str:
 
 
 async def complete(client: httpx.AsyncClient, slot: int, prompt: str, image: bytes | None = None, *,
-                   detail: bytes | None = None, max_tokens: int = 512, json_object: bool = False) -> str:
-    return await _request(client, slot, prompt, _urls(prompt, image, detail), max_tokens, json_object, thinking=False)
+                   detail: bytes | None = None, max_tokens: int = 512, json_object: bool = False,
+                   on_send: Callable[[], None] | None = None) -> str:
+    return await _request(client, slot, prompt, _urls(prompt, image, detail), max_tokens, json_object,
+                          thinking=False, on_send=on_send)
 
 
 async def deep_complete(client: httpx.AsyncClient, slot: int, prompt: str, image: bytes | None = None, *,
@@ -380,7 +384,8 @@ def _urls(prompt: str, image: bytes | None, detail: bytes | None) -> tuple[str, 
 
 
 async def _request(client: httpx.AsyncClient, slot: int, prompt: str, urls: tuple[str, ...],
-                   max_tokens: int | None, json_object: bool, *, thinking: bool = True) -> str:
+                   max_tokens: int | None, json_object: bool, *, thinking: bool = True,
+                   on_send: Callable[[], None] | None = None) -> str:
     inference = _INFERENCE.get()
     # A foreground check may opt into a bounded, plain answer. Background requests
     # always retain native thinking, including calls through the bounded helper.
@@ -402,15 +407,28 @@ async def _request(client: httpx.AsyncClient, slot: int, prompt: str, urls: tupl
         body["max_tokens"] = max_tokens
     if json_object:
         body["response_format"] = {"type": "json_object"}
-    wire_digest = digest(prompt, *urls) if inference.outbound else ""
     if observe := inference.observe:
         # Slot task IDs are not SSE IDs. Only this stream's own prompt progress
         # can confirm a prefill before the first nonempty reasoning or text delta.
         body["return_progress"] = True
+
+    # Finish encoding large visual requests before consuming a one-shot
+    # gateway grant. Keep ownership of the HTTP client on its event loop.
+    def prepare():
+        wire = digest(prompt, *urls) if inference.outbound else ""
+        return wire, json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+    wire_digest, payload = await asyncio.to_thread(prepare) if urls else prepare()
+    if inference.authorize:
+        await inference.authorize()
+    if observe:
         observe("submitted")
     if inference.outbound:
         inference.outbound(body.get("reasoning_effort", "webui-max"), wire_digest)
-    async with client.stream("POST", "/v1/chat/completions", params={"autoload": "false"}, json=body) as response:
+    if on_send:
+        on_send()
+    async with client.stream("POST", "/v1/chat/completions", params={"autoload": "false"},
+                             content=payload, headers={"Content-Type": "application/json"}) as response:
         if observe and response.status_code in (400, 401, 403, 404, 413, 422):
             observe("rejected")
         response.raise_for_status()

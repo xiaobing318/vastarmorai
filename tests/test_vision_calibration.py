@@ -45,8 +45,17 @@ def test_private_read_checks_the_same_handle_before_and_after_read(tmp_path, mon
 def tier(width=2):
     return dict(width=width, binding=KEY, vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
                 p95=-30.5, trials=20, prefill=True, overlap=False,
-                slots=16, demand=11, retained=width, completed=width, queued=max(0, width - 5),
+                slots=16, demand=16, retained=width, completed=width, queued=width,
                 backgroundLimit=0, excessDispatches=0, maxGatewayWaitMs=7, maxNativeAdmissionMs=39)
+
+
+@pytest.mark.parametrize("slots, width", [(1, 1), (3, 2), (7, 5), (8, 6), (16, 2)])
+def test_only_all_native_slots_supply_full_pressure(slots, width):
+    assert calibration.queue_counts(width, slots, slots) == dict(
+        retained=width, completed=width, queued=width, backgroundLimit=0, excessDispatches=0)
+    for invalid in (slots - 1, slots + 1, True, float(slots)):
+        with pytest.raises(ValueError):
+            calibration.queue_counts(width, slots, invalid)
 
 
 @pytest.fixture
@@ -108,13 +117,18 @@ def test_bad_embedding_records_cannot_overwrite_the_main_profile(config, invalid
     assert calibration.embedding_limit(config, KEY, "text") is None
 
 
-@pytest.mark.parametrize("format_tag", ["vision-calibration-v1", "vision-calibration-v1/0.22.1"])
+@pytest.mark.parametrize("format_tag", ["vision-calibration-v1", "vision-calibration-v1/0.22.1",
+                                        "vision-calibration-v2/0.23.0"])
 def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkeypatch, format_tag):
     monkeypatch.setattr(calibration, "__version__", "0.23.0")
     path = calibration._cache(config)
-    state.write_json(path, dict(cache=format_tag, profile=path.parent.name, key=KEY, tiers=[tier()]))
+    data = dict(cache=format_tag, profile=path.parent.name, key=KEY, tiers=[tier()])
+    if format_tag.startswith("vision-calibration-v2"):
+        data["embedding"] = dict(key=KEY, limits={"image": 4})
+    state.write_json(path, data)
     before = path.read_bytes()
     assert calibration.read(config, KEY) == ("invalid", [])
+    assert calibration.embedding_limit(config, KEY, "image") is None
     assert path.read_bytes() == before
     calibration.write(config, KEY, [tier(), tier(3)])
     assert calibration.read(config, KEY) == ("ready", [tier(), tier(3)])
@@ -126,7 +140,7 @@ def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkey
     {"width": 3}, {"width": True}, {"width": 2.0}, {"vram": []}, {"vram": [-1, 0]},
     {"vram": [0, True]}, {"foreground": [0]}, {"foreground": [0.0, 2]},
     {"ram": 2**63}, {"ram": -1}, {"cpu": -0.1}, {"cpu": float("nan")}, {"cpu": True},
-    {"tokens": 8191}, {"tokens": 524289}, {"p95": 301}, {"p95": -float("inf")},
+    {"tokens": 8191}, {"tokens": 524289}, {"p95": True}, {"p95": -float("inf")},
     {"release": 5000, "recoveries": 20}, {"trials": 19}, {"slots": True}, {"slots": 1}, {"demand": 2},
     {"retained": 1}, {"completed": 1}, {"queued": 1}, {"queued": False}, {"backgroundLimit": 1},
     {"excessDispatches": 1}, {"maxGatewayWaitMs": -1}, {"maxNativeAdmissionMs": float("nan")},
@@ -140,7 +154,7 @@ def test_invalid_tiers(patch):
 
 def test_tiers_are_a_prefix_with_a_single_gpu_count():
     for rows in [[], [tier(), tier()], [tier(), tier(4)], [tier(2), tier(3), tier(5)],
-                 [tier(), dict(tier(3), slots=8, demand=6, queued=1)],
+                 [tier(), dict(tier(3), slots=8, demand=8)],
                  [tier(), {**tier(3), "vram": [0], "foreground": [0]}],
                  [{**tier(), "vram": [1] * 65, "foreground": [0] * 65}]]:
         with pytest.raises(ValueError):

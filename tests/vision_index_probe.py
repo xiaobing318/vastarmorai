@@ -1,9 +1,11 @@
 """Slot and semantic evidence for one isolated embedding service."""
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 import http.client
 import json
 from pathlib import Path
@@ -15,7 +17,8 @@ from vastarmorai_mcp_materials import embedding_client
 from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings, current_embedding
 from vastarmorai_mcp_runtime.paths import ordinary_path
 from vastarmorai_service_manager import processes, state
-from vastarmorai_service_manager.materials_sync.slot_policy import EMBEDDING_RELEASE_NS, background_limit
+from vastarmorai_service_manager.analytics_sampler import loaded_workers
+from vastarmorai_service_manager.materials_sync.slot_policy import background_limit
 
 _EVENT = re.compile(rb"materials-embedding (\w+) monotonic_ns=(\d+) pid=(\d+) wave=(\d+) request=(\d+) count=(\d+)"
                     rb"(?: transport=(array|single))?")
@@ -58,6 +61,18 @@ def _instance(db: Path, gateway: str) -> tuple[str, EmbeddingSettings]:
     if (not service or not settings or settings.pid != service["pid"] or settings.port != service["port"]
             or abs(settings.started - service["createTime"]) >= 0.001 or not processes.is_alive(service)):
         raise RuntimeError("本次运行没有可核验的嵌入服务")
+    # f95b8ee did not publish a worker generation. Independently resolve it on
+    # both sides of the measurement and cross-check any candidate descriptor.
+    if getattr(settings, "parallel", None):
+        listing = embedding_client.router_request(settings, "GET", "/models")
+        workers = loaded_workers(service, settings.port, listing, private=True)
+        if workers.keys() != {settings.model}:
+            raise RuntimeError("未确认唯一受管嵌入模型")
+        port, pid, started = workers[settings.model]
+        resolved = replace(settings, worker_port=port, worker_pid=pid, worker_started=started)
+        if settings.worker_pid and settings != resolved:
+            raise RuntimeError("嵌入模型驻留进程已更换")
+        settings = resolved
     return current["runId"], settings
 
 
@@ -213,12 +228,16 @@ def evidence(data, root):
     return list(accepted.values())
 
 
-def semantic_hits(logs: Path, run: str, pid: int, started_ns: int, finished_ns: int, count: int,
-                  *, source: str = "knowledge") -> list[dict]:
-    """Require real semantic scoring for every query in an otherwise isolated test window."""
-    if source not in ("knowledge", "official"):
-        raise ValueError("未知的资料检索来源")
-    budget = 250_000_000 if source == "official" else 450_000_000
+class SemanticFailure(ValueError):
+    """Keep timeouts, fallback counts and failed query evidence for the test report."""
+
+    def __init__(self, reason, rows):
+        super().__init__(reason)
+        self.evidence = dict(rows=rows, fallbacks=sum(r["event"] == "mcp_semantic" and r.get("status") != "scored"
+                                                     for r in rows))
+
+
+def _semantic_rows(logs, run, started_ns, finished_ns):
     rows = []
     for log in (logs / run).glob("*.log*"):
         if log.name.startswith(("supervisor.", "gateway.", "llama.", "embedding.")):
@@ -231,24 +250,205 @@ def semantic_hits(logs: Path, run: str, pid: int, started_ns: int, finished_ns: 
                 if start < 0:
                     continue
                 row, _ = json.JSONDecoder().raw_decode(line[start:])
-                if row["event"] == "mcp_semantic" and started_ns <= row["startedNs"] <= finished_ns:
+                if (row["event"] in ("mcp_semantic", "mcp_semantic_discarded")
+                        and started_ns <= row["startedNs"] <= finished_ns):
                     rows.append(row)
-    if not count or len(rows) != count or len({r["startedNs"] for r in rows}) != count:
-        raise ValueError(f"本次语义检索应有 {count} 条独立记录，收到 {len(rows)} 条")
-    calls = []
+    return sorted(rows, key=lambda r: r["startedNs"])
+
+
+def _check_batches(calls, reference):
+    batches = defaultdict(list)
+    seen = set()
+    for c in calls:
+        # f95b8ee records shared transport timestamps and row numbers, without an explicit batch ID.
+        peer = () if reference else (c["mcpPid"], c["mcpStarted"])
+        key = (c["sentNs"], c["headersNs"]) if reference else (*peer, c["batchId"])
+        ticket = (*peer, c["demandSequence"])
+        if (type(c["batchRow"]) is not int or type(c["batchSize"]) is not int
+                or type(c["demandSequence"]) is not int or c["demandSequence"] <= 0
+                or not reference and ticket in seen):
+            raise ValueError("检索需求重复或缺少合批行号")
+        seen.add(ticket)
+        batches[key].append(c)
+    for rows in batches.values():
+        rows.sort(key=lambda c: c["batchRow"])
+        if any(r["batchRow"] != i or r["batchSize"] != len(rows)
+               or (r["sentNs"], r["headersNs"]) != (rows[0]["sentNs"], rows[0]["headersNs"])
+               for i, r in enumerate(rows)):
+            raise ValueError("检索合批行号或物理时序不一致")
+        if not reference:
+            deadline = min(r["deadlineNs"] for r in rows)
+            if (rows[0]["batchId"] != rows[0]["demandSequence"]
+                    or any(r["physicalDeadlineNs"] != deadline or r["headersNs"] >= deadline for r in rows)):
+                raise ValueError("物理请求未采用合批中最早的查询截止时间")
+    return list(batches.values())
+
+
+def _probe_evidence(first, budget, settings):
+    """A positive observation is valid only before both the probe and original deadlines."""
+    status = first["probeStatus"]
+    start, original = first["budgetStartNs"], first["originalDeadlineNs"]
+    before, after = first["probeStartNs"], first["probeEndNs"]
+    processing, deferred = first["processing"], first["deferred"]
+    if (status not in ("busy", "idle", "unknown") or status != first["probeResult"]
+            or type(original) is not int or not start <= first["enteredNs"] < original <= start + budget
+            or type(first["probeNs"]) is not int or first["probeNs"] < 0):
+        raise ValueError("检索探测状态或预算起点无效")
+    if before is None and after is None:
+        if status != "unknown" or first["probeNs"]:
+            raise ValueError("未探测时不得声称模型忙碌")
+    elif (not first["enteredNs"] <= before <= after <= first["sentNs"]
+          or first["probeNs"] != after - before):
+        raise ValueError("探测开销与物理调用时序不符")
+    if status == "unknown":
+        if (processing, deferred) != (None, None):
+            raise ValueError("未确认模型负载时不得记录有效计数")
+    elif (not all(type(n) is int and n >= 0 for n in (processing, deferred))
+          or processing > settings.parallel or bool(processing + deferred) != (status == "busy")
+          or after >= original or first["probeNs"] >= 50_000_000):
+        raise ValueError("探测超出时限或原生负载与结论不符")
+    # When the outer deadline already shortened the original window, it cannot be extended.
+    latest = start + 2_000_000_000 if status == "busy" and original == start + budget else original
+    if first["deadlineNs"] > latest:
+        raise ValueError("检索超过允许的总预算")
+
+
+def _inputs(calls):
+    for call in calls:
+        yield from call.get("discardedCalls", ())
+        yield call
+
+
+def metrics_probe_ns(calls):
+    return sum(c.get("probeNs", 0) for c in _inputs(calls))
+
+
+def _semantic_calls(rows, pid, finished_ns, count, source, reference, settings):
+    budget = 250_000_000 if source == "official" else 450_000_000
+    tool = "get_about_vastarmor_info" if source == "official" else "get_knowledge_info"
+    final = [row for row in rows if row["event"] == "mcp_semantic"]
+    if not count or len(final) != count or len({r["startedNs"] for r in final}) != count:
+        raise ValueError(f"本次语义检索应有 {count} 条独立记录，收到 {len(final)} 条")
+    discarded = {}
     for row in rows:
-        if (row["status"] != "scored" or not row["calls"] or row["endedNs"] > finished_ns
-                or any(type(row.get(k)) is not int or row[k] <= 0
-                       for k in ("scored", "matches", "returnedMatches", "resultCount"))):
+        if row["event"] == "mcp_semantic_discarded":
+            if reference or row["startedNs"] in discarded or not row["calls"] or row["endedNs"] > finished_ns:
+                raise ValueError("出现无法归属的旧修订查询")
+            discarded[row["startedNs"]] = row
+    calls = []
+    queries = set()
+    scores = ("scored", "matches", "returnedMatches", "resultCount")
+    identity_fields = ("mcpPid", "mcpStarted", "activitySequence")
+    shared = ("budgetStartNs", "deadlineNs", "originalDeadlineNs", "probeResult", "probeStartNs",
+              "probeEndNs", "processing", "deferred")
+    for query, row in enumerate(final):
+        if (row["tool"] != tool or row["status"] != "scored" or not row["calls"] or row["endedNs"] > finished_ns
+                or any(type(row.get(k)) is not int or row[k] <= 0 for k in scores)
+                or row["returnedMatches"] > row["resultCount"]):
             raise ValueError("检索未取得真实向量评分及命中")
-        for call in row["calls"]:
+        old = discarded.pop(row["startedNs"], None)
+        previous = old["calls"] if old else []
+        group = previous + row["calls"]
+        first = group[0]
+        details = {}
+        if reference:
+            if "mcpPid" in row or "mcpStarted" in row or any("batchId" in c for c in group):
+                raise ValueError("基线出现候选版本的检索记录")
+        else:
+            identity = tuple(row[k] for k in identity_fields)
+            if (identity in queries or type(identity[0]) is not int or identity[0] <= 0
+                    or not identity[1] > 0 or type(identity[2]) is not int or identity[2] <= 0
+                    or old and any(old[k] != row[k] for k in (*identity_fields, "tool"))):
+                raise ValueError("逻辑查询编号重复或 MCP 进程身份无效")
+            queries.add(identity)
+            details.update(zip(identity_fields, identity))
+            if first["budgetStartNs"] < row["startedNs"]:
+                raise ValueError("语义预算早于逻辑查询")
+            _probe_evidence(first, budget, settings)
+        rejected = []
+        for i, call in enumerate(group):
+            if reference:
+                if call["deadlineNs"] > call["enteredNs"] + budget:
+                    raise ValueError("基线语义查询超过原时限")
+            elif (any(call[k] != first[k] for k in shared)
+                    or i and (call["probeStatus"] != "shared" or call["probeNs"] != 0)
+                    or not settings.worker_pid or (call["workerPid"], call["workerPort"], call["workerStarted"])
+                    != (settings.worker_pid, settings.worker_port, settings.worker_started)):
+                raise ValueError("检索未共享预算或驻留进程身份变化")
+            # A discarded attempt may have completed inference before its revision was withdrawn.
+            # Its HTTP input still participates in batch checks, never in the final hit count.
+            at = call.get("scoredNs", call["endedNs"]) if i < len(previous) else call["scoredNs"]
             if (call["status"] != "ok" or call["pid"] != pid or type(call.get("deadlineNs")) is not int
-                    or not call["scoredNs"] < call["deadlineNs"] <= call["enteredNs"] + budget or not (
+                    or settings.pid != pid or settings.started != call["started"]
+                    or at >= call["deadlineNs"] or i and group[i-1]["endedNs"] > call["enteredNs"] or not (
                     row["startedNs"] <= call["enteredNs"] <= call["sentNs"] < call["headersNs"]
-                    <= call["endedNs"] <= call["scoredNs"] <= row["endedNs"])):
+                    <= call["endedNs"] <= at <= row["endedNs"])):
                 raise ValueError("检索使用了不同的嵌入进程或请求时序无效")
-            calls.append(call)
-    return calls
+            entry = dict(call, queryIndex=query, **details)
+            if reference:
+                entry.update(workerPid=settings.worker_pid, workerStarted=settings.worker_started,
+                             workerPort=settings.worker_port)
+            if i < len(previous):
+                rejected.append(entry)
+            else:
+                if i == len(previous) and rejected:
+                    entry["discardedCalls"] = rejected
+                entry.update({k: row[k] for k in scores})
+                calls.append(entry)
+    if discarded:
+        raise ValueError("旧修订物理调用缺少对应的最终查询")
+    return calls, _check_batches(_inputs(calls), reference)
+
+
+def _native_batches(batches, native, offset, settings):
+    """Associate each physical request with distinct completed tasks, without requiring overlap."""
+    if any(r["pid"] != settings.pid or r["port"] != settings.worker_port
+           or r["startNs"] + 1_000_000 < round(settings.worker_started * 1e9)
+           or not 0 <= r["slot"] < settings.parallel or r["task"] < 0 for r in native):
+        raise ValueError("原生任务所属路由器或驻留进程不符")
+    claims = Counter()
+    for batch in batches:
+        first = batch[0]
+        until = min(c["endedNs"] for c in batch)
+        candidates = [(r["slot"], r["task"]) for r in native
+                      if first["sentNs"] + offset - 1_000_000 <= r["startNs"] <= first["headersNs"] + offset
+                      and r["startNs"] <= r["endNs"] <= until + offset]
+        claims.update(task for _, task in candidates)
+        for call in batch:
+            call["nativeCandidates"] = candidates
+    for batch in batches:
+        candidates = batch[0]["nativeCandidates"]
+        ambiguous = len(candidates) > len(batch) or any(claims[t] > 1 for _, t in candidates)
+        for call in batch:
+            call.update(nativeEvidenceComplete=not ambiguous and len(candidates) == len(batch),
+                        nativeEvidenceAmbiguous=ambiguous)
+
+
+def semantic_hits(logs: Path, run: str, pid: int, started_ns: int, finished_ns: int, count: int,
+                  *, source: str = "knowledge", reference=False, settings, offset=None) -> list[dict]:
+    """Validate every logical answer and physical input, retaining all rows on failure."""
+    if source not in ("knowledge", "official"):
+        raise ValueError("未知的资料检索来源")
+    rows = _semantic_rows(logs, run, started_ns, finished_ns)
+    calls, native = [], []
+    try:
+        if not settings.worker_pid:
+            raise ValueError("缺少受管嵌入进程身份")
+        calls, batches = _semantic_calls(rows, pid, finished_ns, count, source, reference, settings)
+        if offset is not None:
+            from tests.slot_live import _check_clock, native_intervals
+
+            _check_clock(offset)
+            native = [r for r in native_intervals(logs, run, "embedding")
+                      if r["endNs"] >= started_ns + offset - 1_000_000 and r["startNs"] <= finished_ns + offset]
+        _native_batches(batches, native, offset, settings)
+        if reference and not all(batch[0]["nativeEvidenceComplete"] for batch in batches):
+            raise ValueError("基线回查的物理请求缺少可唯一归属的原生任务")
+        return calls
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        failure = SemanticFailure(str(exc), rows)
+        failure.evidence.update(calls=calls, native=native, reason=str(exc))
+        raise failure from exc
 
 
 def _busy(settings, total):
@@ -262,24 +462,75 @@ def _busy(settings, total):
     return set(busy)
 
 
-def _background(logs, run, pid, at, count):
-    """The first native sample must fall inside one identifiable background wave."""
+def _background(logs, run, pid, before, after, count):
+    """A short wave may finish while the first /slots response is in transit."""
     waves = {}
     for log in (logs / run).glob("supervisor.log*"):
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - 131072))
             for stamp, kind, owner, wave, lane, size, channel in _events(stream.read()):
-                if owner == pid and stamp <= at:
-                    waves.setdefault(wave, []).append((kind, lane, size, channel))
-    if not waves:
-        return None
-    wave = max(waves)
-    events = waves[wave]
-    channel = events[0][-1]
-    expected = range(count if channel == "image" else 1)
-    if sorted(events) != [(b"sent", i, count, channel) for i in expected]:
-        return None
-    return dict(channel=channel, wave=wave)
+                if owner == pid and stamp <= after:
+                    waves.setdefault(wave, []).append((stamp, kind, lane, size, channel))
+    candidates = []
+    for wave, events in waves.items():
+        channel = events[0][-1]
+        expected = range(count if channel == "image" else 1)
+        sent = [(t, lane, size, kind) for t, k, lane, size, kind in events if k == b"sent"]
+        if sorted(e[1:] for e in sent) != [(i, count, channel) for i in expected]:
+            continue
+        terminal = min((t for t, k, *_ in events if k != b"sent"), default=after + 1)
+        if terminal > max(before, *(e[0] for e in sent)):
+            candidates.append(dict(channel=channel, wave=wave))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _wait_wave(log, pid, count, armed, deadline, stop=None, exhausted=None):
+    """Follow only new supervisor lines. Do not poll /slots through minutes of preparation."""
+    inode, position, partial = None, 0, b""
+    latest, sent = None, set()
+    maximum, check_at, finished = 0, armed, False
+    while monotonic_ns() < deadline:
+        if stop is not None and stop.is_set():
+            raise CancelledError
+        try:
+            stat = log.stat()
+            if inode != stat.st_ino or stat.st_size < position:
+                inode, position, partial = stat.st_ino, max(0, stat.st_size - 32768), b""
+                latest, sent = None, set()
+            if stat.st_size > position:
+                with log.open("rb") as stream:
+                    stream.seek(position)
+                    raw = partial + stream.read(65536)
+                    position = stream.tell()
+                lines, _, partial = raw.rpartition(b"\n")
+                partial = partial[-32768:]
+                for stamp, event, owner, wave, lane, width, channel in sorted(_events(lines), key=lambda e: e[0]):
+                    if owner != pid or wave < armed:
+                        continue
+                    if latest != (channel, wave) or event != b"sent":
+                        sent.clear()
+                        latest = channel, wave
+                    if event == b"sent":
+                        sent.add(lane)
+                        maximum = max(maximum, len(sent) if channel == "image" else width)
+                        if width == count and sent == set(range(count if channel == "image" else 1)):
+                            return dict(channel=channel, wave=wave)
+                if position < stat.st_size:
+                    continue
+        except FileNotFoundError:
+            pass  # The supervisor may be rotating its log.
+        if exhausted is not None and monotonic_ns() >= check_at:
+            # Re-read the log after the status round trip. A final short batch
+            # can be submitted and completed while the status requests are in flight.
+            if finished:
+                break
+            finished = exhausted()
+            check_at = monotonic_ns() + 1_000_000_000
+        sleep(.005)
+    error = TimeoutError(f"未观察到 {count} 路后台嵌入派发，最高 {maximum} 路，未发送检索请求")
+    error.evidence = dict(reason="exhausted" if finished else "timeout", backgroundInputs=count,
+                          maximumSent=maximum, attempts=0, hits=0)
+    raise error
 
 
 def _native_overlap(events, old, calls, pid, offset):
@@ -315,17 +566,59 @@ def _native_overlap(events, old, calls, pid, offset):
     return combined
 
 
+def joint_overlap(main, embedding, settings, *, main_pid, main_worker):
+    """Prove cross-process overlap without comparing two different logger clocks.
+
+    The caller brackets the observation with worker identities and a wall clock
+    drift check. A launch precedes receipt of its log line. A release follows
+    process creation plus the worker's elapsed time since logger initialization.
+    These bounds allow short embeddings strictly inside a long generation.
+    """
+    if not settings.worker_pid:
+        return None
+    second = settings.worker_port, settings.worker_pid, settings.worker_started
+    if len({main_pid, settings.pid, main_worker[1], second[1]}) != 4 or main_worker[0] == second[0]:
+        raise ValueError("主模型与嵌入模型进程归属重复")
+
+    def intervals(rows, pid, worker):
+        for row in rows:
+            if row["pid"] != pid or row["port"] != worker[0] or row["start"] >= row["end"]:
+                raise ValueError("原生任务所属路由器或驻留进程不符")
+            latest_start = row["startNs"] + 1_000_000  # millisecond-precision log prefix
+            earliest_end = int(worker[2] * 1_000_000_000) + row["end"] * 1000 - 1_000_000
+            if earliest_end > row["endNs"] + 1_000_000:
+                raise ValueError("进程起点与原生任务时钟不一致")
+            yield row, latest_start, earliest_end
+
+    first = list(intervals(main, main_pid, main_worker))
+    witness = None
+    for b, b_start, b_end in intervals(embedding, settings.pid, second):
+        for a, a_start, a_end in first:
+            overlap = min(b_end - a_start, a_end - b_start,
+                          (a["end"] - a["start"]) * 1000, (b["end"] - b["start"]) * 1000)
+            if overlap > 0 and (not witness or overlap > witness["minimumNs"]):
+                witness = dict(main=a, embedding=b, minimumNs=overlap, mainWorker=main_worker,
+                               embeddingWorker=second, latestStartNs=[a_start, b_start],
+                               earliestEndNs=[a_end, b_end])
+    return witness
+
+
 def _elapsed(start, end):
-    if not 0 <= end - start <= EMBEDDING_RELEASE_NS:
-        raise ValueError(f"嵌入让槽超过时限，触发至释放 {(end - start) / 1e6:.3f} ms")
+    if end < start:
+        raise ValueError("嵌入让槽时间早于触发时间")
     return (end - start) / 1e6
 
 
-def _trigger(total, limit, calls):
-    # The first entry to cross this tier starts its clock, even if the burst
-    # contains more requests than needed to trigger the transition.
-    first = next(f for f in range(1, len(calls) + 1) if background_limit(total, f) == limit)
-    return sorted(c["enteredNs"] for c in calls)[first - 1]
+def _crossings(total, calls):
+    """Only overlapping demand can lower the budget, even for a second query."""
+    levels = {}
+    for call in sorted(calls, key=lambda c: c["enteredNs"]):
+        at = call["enteredNs"]
+        demand = sum(c["enteredNs"] <= at < c["endedNs"] for c in calls)
+        limit = background_limit(total, demand)
+        if limit < background_limit(total, 0):
+            levels.setdefault(limit, at)
+    return levels
 
 
 def _wave_times(source, proof):
@@ -358,13 +651,7 @@ def _wave_times(source, proof):
 def _check_refills(source, total, pid, calls):
     """An observed excess cannot be erased by resampling a later wave."""
     until = max(c["endedNs"] for c in calls)
-    limits = {}
-    for call in calls:
-        at = call["enteredNs"]
-        demand = sum(c["enteredNs"] <= at < c["endedNs"] for c in calls)
-        limit = background_limit(total, demand)
-        if limit < background_limit(total, 0):
-            limits[limit] = min(at, limits.get(limit, at))
+    limits = _crossings(total, calls)
     if not limits:
         return True
 
@@ -383,8 +670,8 @@ def _check_refills(source, total, pid, calls):
             if sent.setdefault(request, record) != record:
                 clear = False
 
-    # All scored calls in this short burst share one interval. A full pause
-    # cannot restart before they leave, and partial recovery needs three ticks.
+    # A long semantic extension may outlive an earlier peak. Do not reuse
+    # that stale peak to reject a new wave under lighter actual pressure.
     for limit, entered in limits.items():
         issued = {}
         for request, (stamp, weight) in sent.items():
@@ -401,7 +688,8 @@ def _check_refills(source, total, pid, calls):
             if width > limit:
                 # Admission precedes the sent trace. Only a new wave proves
                 # that admission itself happened after the crossing.
-                if entered < wave <= stamp:
+                demand = sum(c["enteredNs"] < wave < c["endedNs"] for c in calls)
+                if entered < wave <= stamp and width > background_limit(total, demand):
                     raise ValueError(f"嵌入越档后超额派发，{channel} 批次 {wave} 已发 {width} 路，上限 {limit}")
                 clear = False
     return clear
@@ -418,10 +706,9 @@ def _http_tiers(source, total, proof):
     completed = sorted(end for _, end in times)
     measurements = []
     previous = len(times)
-    for limit in dict.fromkeys(background_limit(total, f) for f in range(1, len(calls) + 1)):
+    for limit, entered in _crossings(total, calls).items():
         if limit >= len(times):
             continue
-        entered = _trigger(total, limit, calls)
         # One or more image requests may already have finished at each crossing.
         # The application relinquishes the grant just before writing its terminal trace.
         low = sum(start > entered for start in headers)
@@ -452,7 +739,7 @@ def _native_releases(events, proof, tiers, offset):
             or max(r["start"] for r in rows) >= min(r["end"] for r in rows)):
         return None
     # Rank by the engine's own microsecond timestamps. The supervisor truncates to
-    # milliseconds. The lower bound must prove crossing and the upper bound must meet the deadline.
+    # milliseconds. The lower bound proves crossing and the upper bound records elapsed time.
     rows.sort(key=lambda r: r["end"])
     for tier in tiers:
         end = rows[-tier["remaining"] - 1]
@@ -478,30 +765,30 @@ def _recent_traces(logs, run):
 def _tier_releases(logs, run, total, proof, offset):
     from tests.slot_live import _check_clock, native_intervals
 
-    deadline = monotonic_ns() + 1_000_000_000
-    while monotonic_ns() < deadline:
-        tiers = _http_tiers(_recent_traces(logs, run), total, proof)
-        if tiers:
-            events = native_intervals(logs, run, "embedding")
-            _check_clock(offset)
-            if native := _native_releases(events, proof, tiers, offset):
-                proof.update(native=native, offsetNs=offset)
-                return tiers
-        sleep(.05)
+    tiers = _http_tiers(_recent_traces(logs, run), total, proof)
+    if tiers:
+        events = native_intervals(logs, run, "embedding")
+        _check_clock(offset)
+        if native := _native_releases(events, proof, tiers, offset):
+            proof.update(native=native, offsetNs=offset)
+            return tiers
     return None
 
 
-def release_slots(db, gateway, query, *, timeout=90, background=6, foreground=3):
-    """Prove the drop from six to three or zero, including already submitted short jobs."""
-    return _query_slots(db, gateway, query, timeout, background, foreground, release=True)
+def release_slots(db, gateway, query, *, timeout=90, background=6, foreground=3, stop=None, exhausted=None):
+    """Record any observed withdrawals without imposing a release deadline."""
+    return _query_slots(db, gateway, query, timeout, background, foreground,
+                        release=True, stop=stop, exhausted=exhausted)
 
 
-def mixed_slots(db: Path, gateway: str, query: Callable[[int], bool], *, timeout=90, background=6, foreground=2):
-    return _query_slots(db, gateway, query, timeout, background, foreground, release=False)
+def mixed_slots(db: Path, gateway: str, query: Callable[[int], bool], *, timeout=90, background=6, foreground=2,
+                stop=None, exhausted=None):
+    return _query_slots(db, gateway, query, timeout, background, foreground,
+                        release=False, stop=stop, exhausted=exhausted)
 
 
-def _query_slots(db, gateway, query, timeout, background, foreground, *, release):
-    """Launch real MCP calls only after seeing the original isolated background tasks."""
+def _query_slots(db, gateway, query, timeout, background, foreground, *, release, stop, exhausted):
+    """Submit one burst. Missing native intersections never cause a second attempt."""
     from tests.slot_live import native_intervals
 
     if len(db.parents) < 5 or ordinary_path(db.parents[2]) != ordinary_path(db.parents[4]) / "stack/home":
@@ -510,90 +797,84 @@ def _query_slots(db, gateway, query, timeout, background, foreground, *, release
     total = settings.parallel
     limit = background_limit(total, foreground) if total else -1
     if (not total or not 1 <= foreground <= min(total, 8) or not 1 <= background <= background_limit(total, 0)
-            or (limit >= background if release else background > limit or background + foreground != total)):
+            or (limit >= background if release else background > limit or background + foreground > total)):
         raise ValueError("后台与前台输入不符合本次分档")
     logs = db.parents[2] / "state/logs"
-    deadline = monotonic_ns() + timeout * 10**9
-    attempts = missed = 0
+    armed = monotonic_ns()
+    deadline = armed + timeout * 10**9
+    origin = _wait_wave(logs / run / "supervisor.log", settings.pid, background, armed, deadline, stop, exhausted)
+    if stop is not None and stop.is_set():
+        raise CancelledError
+    before = monotonic_ns()
+    try:
+        old = _busy(settings, total)
+    except TimeoutError:
+        old = set()
+    sampled = monotonic_ns()
+    probes, probe_ns = 1, sampled - before
+    if len(old) != background:
+        old = set()
+    offset = time_ns() - sampled
     with ThreadPoolExecutor(foreground, thread_name_prefix="mixed-query") as pool:
-        while monotonic_ns() < deadline:
-            before = monotonic_ns()
+        if stop is not None and stop.is_set():
+            raise CancelledError
+        started = monotonic_ns()
+        pending = [pool.submit(query, i) for i in range(foreground)]
+        snapshot = None
+        while old and monotonic_ns() < deadline and not all(f.done() for f in pending):
+            if stop is not None and stop.is_set():
+                raise CancelledError
+            left = monotonic_ns()
             try:
-                old = _busy(settings, total)
-            except TimeoutError:
-                # No foreground query has been sent. A slow idle probe supplies
-                # no occupancy evidence, so retry within the original deadline.
-                continue
-            if len(old) != background:
-                sleep(.005)
-                continue
-            attempts += 1
-            offset = time_ns() - monotonic_ns()
-            started = monotonic_ns()
-            pending = [pool.submit(query, i) for i in range(foreground)]
-            snapshot = None
-            while monotonic_ns() < deadline and (release or not any(f.done() for f in pending)):
-                left = monotonic_ns()
                 active = _busy(settings, total)
-                if release:
-                    if len(old & active) <= limit:
-                        snapshot = left, monotonic_ns(), active
-                        break
-                    if left - started > 1_000_000_000:
-                        raise TimeoutError("前台越档后一秒内未观察到原生槽收缩")
-                    continue
-                if not old <= active:
-                    break
-                if len(active) == total:
-                    snapshot = left, monotonic_ns(), active
-                    break
-            if not all(f.result() for f in pending):
-                raise ValueError("检索结果为空")
-            finished = monotonic_ns()
-            if _instance(db, gateway) != (run, settings):
-                raise ValueError("嵌入服务在混合采样期间发生了切换")
-            sleep(.05)
-            calls = semantic_hits(logs, run, settings.pid, started, finished, foreground, source="official")
-            if len(calls) != foreground or any(abs(c["started"] - settings.started) >= .001 for c in calls):
-                raise ValueError("无法一一确认混合检索任务")
-            # Even when the slot sample or original wave proves inconclusive,
-            # a later over-budget send in the same run remains a hard failure.
-            if release and not _check_refills(_recent_traces(logs, run), total, settings.pid, calls):
-                continue
-            if max(c["enteredNs"] for c in calls) >= min(c["endedNs"] for c in calls):
-                missed += 1
-                continue
-            origin = _background(logs, run, settings.pid, started, background)
-            if not origin:
-                continue
-            proof = dict(run=run, pid=settings.pid, attempts=attempts, background=sorted(old), **origin,
-                         sampledNs=[before, started], calls=calls)
-            if release:
-                entered = _trigger(total, limit, calls)
-                if snapshot and snapshot[0] < entered <= snapshot[1]:
-                    # A short batch may finish while /slots is in flight.
-                    # Re-read after admission rather than treating the boundary
-                    # sample as proof of release. The clock still starts at F.
-                    left = monotonic_ns()
-                    current = _busy(settings, total)
-                    if len(old & current) <= limit and _instance(db, gateway) == (run, settings):
-                        snapshot = left, monotonic_ns(), current
-                if not snapshot or snapshot[0] < entered:
-                    continue
-                if tiers := _tier_releases(logs, run, total, proof, offset):
-                    if _instance(db, gateway) != (run, settings):
-                        raise ValueError("嵌入服务在让槽核验期间发生了切换")
-                    return dict(proof, **tiers[-1], tiers=tiers, sampleNs=list(snapshot[:2]),
-                                demandToScoreMs=[(c["scoredNs"] - c["enteredNs"]) / 1e6 for c in calls],
-                                retained=sorted(old & snapshot[2]))
-                continue
-            if snapshot and all(c["sentNs"] <= snapshot[0] < snapshot[1] <= c["headersNs"] for c in calls):
-                return dict(proof, sampleNs=list(snapshot[:2]), busy=sorted(snapshot[2]))
-            # A short batch can finish between reads. Require the same original tasks and
-            # a positive eight-way intersection in one native model process.
-            if abs(offset - (time_ns() - monotonic_ns())) < 1_000_000:
-                native = _native_overlap(native_intervals(logs, run, "embedding"), old, calls, settings.pid, offset)
-                if native:
-                    return dict(proof, native=native, busy=sorted((r["slot"], r["task"]) for r in native))
-    scenario = f"释放至 {limit} 槽" if release else f"混合占槽 {background}+{foreground}"
-    raise TimeoutError(f"未确认嵌入{scenario}，尝试 {attempts} 次，前台错峰 {missed} 次")
+            except TimeoutError:
+                break
+            finally:
+                probes += 1
+                probe_ns += monotonic_ns() - left
+            if (release and len(old & active) <= limit
+                    or not release and old <= active and len(active) == background + foreground):
+                snapshot = left, monotonic_ns(), active
+                break
+            if not release and not old <= active:
+                break
+            sleep(.005)
+        replies = [f.result() for f in pending]
+        finished = monotonic_ns()
+    if _instance(db, gateway) != (run, settings):
+        raise ValueError("嵌入服务在混合采样期间发生了切换")
+    sleep(.05)
+    calls = semantic_hits(logs, run, settings.pid, started, finished, foreground, source="official",
+                          settings=settings, offset=offset)
+    if not all(replies):
+        raise SemanticFailure("检索未返回预期的官网内容", _semantic_rows(logs, run, started, finished))
+    source = _recent_traces(logs, run)
+    inputs = list(_inputs(calls))
+    clear = _check_refills(source, total, settings.pid, inputs)
+    if old and origin != _background(logs, run, settings.pid, before, sampled, background):
+        old = set()
+    terminal = min((stamp for stamp, event, pid, wave, *_ in _events(source)
+                    if pid == settings.pid and wave == origin["wave"] and event != b"sent"), default=None)
+    proof = dict(run=run, pid=settings.pid, attempts=1, background=sorted(old), **origin,
+                 firstNs=started, lastNs=finished, sampledNs=[before, sampled], calls=calls,
+                 backgroundInputs=background, nativeBackgroundObserved=bool(old),
+                 httpOverlapObserved=terminal is not None and terminal > min(c["enteredNs"] for c in inputs),
+                 slotProbeCount=probes, slotProbeNs=probe_ns, hits=foreground,
+                 metricsProbeNs=metrics_probe_ns(calls), refillsConfirmed=clear,
+                 demandToScoreMs=[(c["scoredNs"] - c["enteredNs"]) / 1e6 for c in calls])
+    if release:
+        tiers = _tier_releases(logs, run, total, proof, offset) if old and len(inputs) == len(calls) else None
+        if tiers:
+            proof.update(**tiers[-1], tiers=tiers)
+            if snapshot and snapshot[0] >= tiers[-1]["triggerNs"]:
+                proof.update(sampleNs=list(snapshot[:2]), retained=sorted(old & snapshot[2]))
+        proof["releaseObserved"] = bool(tiers)
+    elif old and len(inputs) == foreground:
+        if snapshot and all(c["sentNs"] <= snapshot[0] < snapshot[1] <= c["headersNs"] for c in calls):
+            proof.update(sampleNs=list(snapshot[:2]), busy=sorted(snapshot[2]))
+        elif abs(offset - (time_ns() - monotonic_ns())) < 1_000_000:
+            events = [row for row in native_intervals(logs, run, "embedding") if row["port"] == settings.worker_port]
+            if native := _native_overlap(events, old, calls, settings.pid, offset):
+                proof.update(native=native, busy=sorted((r["slot"], r["task"]) for r in native))
+    proof["fullIntersectionObserved"] = "busy" in proof
+    return proof

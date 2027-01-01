@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from hashlib import sha256
 import math
 import sqlite3
 import struct
@@ -227,6 +228,76 @@ def test_two_remaining_texts_do_not_imply_an_approved_pair(repository, monkeypat
                         parallelism=lambda limit: 3 if limit >= 3 else 1)
     assert [call.args[1] for call in send.call_args_list] == [[p] for p in target.prompts.values()]
     assert vector_store.load(vector_store.cache_path(repository.path), target)
+
+
+@pytest.mark.parametrize("replace_cache", [False, True])
+def test_official_cursor_keeps_its_generation_until_committed(repository, monkeypatch, replace_cache):
+    writes, cursor, pins = Writes(), embeddings._Cursor(), []
+    events = []
+    log = SimpleNamespace(debug=lambda message, *args: events.append(message % args))
+    send = Mock(return_value=[VECTOR])
+    monkeypatch.setattr(embeddings, "request_embeddings", send)
+
+    def step(idle=True):
+        return embeddings._refresh(repository, SETTINGS, lambda: False, writes, Mock(), lambda: idle, log,
+                                   cursor=cursor, batch_revision=pins.append)
+
+    assert step() is None
+    generation, revision = cursor.generation, cursor.target.revision
+    assert len(cursor.pending) == 1
+    with pytest.raises(embeddings._Pause):
+        step(False)
+    assert send.call_count == 1 and len(cursor.pending) == 1
+    cache = vector_store.cache_path(repository.path)
+    if replace_cache:
+        vector_cache.prepare(cache, cursor.target)
+        with pytest.raises(ValueError, match="代次"):
+            step()
+        assert len(cursor.pending) == 1 and not vector_store.load(cache, cursor.target)
+    else:
+        assert step()[0] == revision
+        assert not cursor.pending and vector_store.load(cache, cursor.target)
+    assert pins == [revision, None] * 3 and not writes.active
+    assert cursor.generation == generation and send.call_count == 2
+    completed = [event for event in events if event.startswith("materials-index complete ")]
+    committed = [event for event in events if event.startswith("materials-index-commit ")]
+    assert len(completed) == 2 and len(committed) == (1 if replace_cache else 2)
+    for receipt, done, key in zip(committed, completed, cursor.target.prompts):
+        assert done.split(" batch=")[1] in receipt
+        assert f" revision={sha256(revision.encode()).hexdigest()[:24]} " in receipt
+        digest = sha256(key.encode()).hexdigest()
+        assert receipt.endswith(f" digest={digest} keys={digest[:24]}")
+        assert events.index(receipt) > events.index(done)
+
+
+def test_large_batch_receipt_is_bounded_and_hides_source_identifiers():
+    keys = [sha256(str(i).encode()).hexdigest() for i in range(1024)]
+    log = Mock()
+    embeddings._receipt(log, 42, 123, "private-revision", keys, source="official")
+    message, *args = log.debug.call_args.args
+    receipt = message % tuple(args)
+    assert len(receipt) < 300 and receipt.endswith(" keys=omitted")
+    assert " count=1024 " in receipt and "private-revision" not in receipt
+    digest = sha256("\n".join(keys).encode()).hexdigest()
+    assert f" digest={digest} " in receipt
+
+
+def test_text_batch_rolls_back_all_rows_on_a_late_insert_failure(repository, monkeypatch):
+    target, path = _target(repository), vector_store.cache_path(repository.path)
+    first, second = target.prompts
+    generation, _ = vector_cache.prepare(path, target)
+    vector_cache.put(path, target, generation, second, VECTOR)
+    transaction = Mock(wraps=vector_cache._transaction)
+    monkeypatch.setattr(vector_cache, "_transaction", transaction)
+    with pytest.raises(ValueError):
+        vector_cache.put_many(path, target, generation, [(first, VECTOR), (second, (1.0,))])
+    transaction.assert_not_called()
+    with pytest.raises(sqlite3.IntegrityError):
+        vector_cache.put_many(path, target, generation, [(first, VECTOR), (second, VECTOR)])
+    transaction.assert_called_once()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT digest FROM vectors").fetchall() == [(second,)]
+        assert db.execute("SELECT ready FROM metadata").fetchone() == (0,)
 
 
 def test_long_title_does_not_block_index_or_change_document_title(repository, monkeypatch):
@@ -473,21 +544,100 @@ def test_busy_request_pauses_after_one_inflight_chunk_and_resume_skips_it(reposi
     assert vector_store.load(vector_store.cache_path(repository.path), _target(repository))
 
 
-def test_ready_monitor_runs_outside_cache_writes_and_can_force_retirement(repository, monkeypatch):
-    writes, report = Writes(), Mock()
+@pytest.mark.parametrize("load_after", [1, 3, None])
+def test_official_rebind_precedes_first_manual_turn_and_bounds_reader_wait(repository, monkeypatch, load_after):
+    generate = Mock(return_value=[VECTOR])
+    monkeypatch.setattr(embeddings, "request_embeddings", generate)
+    _refresh(repository)
+    writes, turns, checked = Writes(), [], []
+    now = 1_000_000_000
+
+    def sleep(seconds):
+        nonlocal now
+        assert not writes.active and not writes.condition.locked()
+        now += round(seconds * 1e9)
+
+    def readers(token):
+        assert not writes.active
+        target = _target(repository)
+        path = vector_store.cache_path(repository.path)
+        assert token == vector_store.ready_token(target.revision, target.model, vector_store.stamp(path))
+        checked.append(token)
+        return load_after is not None and checked.count(token) >= load_after
+
+    def monitor(revision):
+        assert revision == repository.head().revision
+        assert vector_store.load(vector_store.cache_path(repository.path), _target(repository))
+        turns.append((revision, now))
+        if len(turns) == 1:
+            repository.activate(repository.stage(1, dict(repository.snapshot().documents)), 1)
+        return True
+
+    monkeypatch.setattr(embeddings, "time", SimpleNamespace(monotonic_ns=lambda: now, sleep=sleep))
+    embeddings.run_index(repository.path, SETTINGS, lambda: len(turns) == 2 or now > 6_000_000_000,
+                         writes, Mock(), lambda: True, monitor=monitor, readers_ready=readers)
+    assert len(turns) == len(set(checked)) == 2 and turns[0][0] != turns[1][0]
+    assert generate.call_count == 2
+    wait = (load_after - 1) * 50_000_000 if load_after else 2_000_000_000
+    assert turns[1][1] - turns[0][1] == turns[0][1] - 1_000_000_000 == wait
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_pause_after_last_official_input_cannot_skip_reader_handoff(repository, monkeypatch, reuse):
+    monkeypatch.setattr(embeddings, "request_embeddings", Mock(return_value=[VECTOR]))
+    if reuse:
+        _refresh(repository)
+    report, loaded, stop = Mock(), Event(), Event()
+    paused = False
+
+    def idle():
+        nonlocal paused
+        if not paused and report.called:
+            phase, done, total, _ = report.call_args.args
+            if phase == "building" and done == total:
+                paused = True
+                return False
+        return True
+
+    def monitor(revision):
+        phase, done, total, _ = report.call_args.args
+        if done == total:
+            assert phase == "ready" and loaded.is_set()
+            stop.set()
+
+    until = time.monotonic() + 5
+    embeddings.run_index(repository.path, SETTINGS, lambda: stop.is_set() or time.monotonic() >= until,
+                         Writes(), report, idle, monitor=monitor, readers_ready=lambda _: loaded.set() or True)
+    assert paused and stop.is_set()
+
+
+def test_no_reader_handoff_for_empty_official_manifest(repository, monkeypatch):
+    repository.restrict({FIRST: "待核实", OTHER: "待核实"})
+    loaded = Mock(return_value=True)
+    stop = Event()
+    until = time.monotonic() + 5
+    embeddings.run_index(repository.path, SETTINGS, lambda: stop.is_set() or time.monotonic() >= until,
+                         Writes(), Mock(), lambda: True, monitor=lambda _: stop.set(), readers_ready=loaded)
+    assert stop.is_set() and not loaded.called
+
+
+def test_monitor_runs_between_batches_outside_cache_writes_and_can_force_retirement(repository, monkeypatch):
+    writes, report, phases = Writes(), Mock(), []
     generate = Mock(return_value=[VECTOR])
     monkeypatch.setattr(embeddings, "request_embeddings", generate)
 
-    def monitor():
-        assert report.call_args.args[0] == "ready"
+    def monitor(revision):
+        assert revision == repository.head().revision
+        phases.append(report.call_args.args[0])
         assert not writes.active and not writes.condition.locked()
-        raise RuntimeError("restart required")
+        if phases[-1] == "ready":
+            raise RuntimeError("restart required")
 
     deadline = time.monotonic() + 5
     with pytest.raises(RuntimeError, match="restart required"):
         embeddings.run_index(repository.path, SETTINGS, lambda: time.monotonic() >= deadline, writes, report, lambda: True,
                              monitor=monitor)
-    assert generate.call_count == 2
+    assert generate.call_count == 2 and phases == ["building", "ready"]
 
 
 def test_timeout_hands_control_back_to_lifecycle_before_retry(repository, monkeypatch):
@@ -586,7 +736,7 @@ def test_foreground_enters_between_idle_observation_and_dispatch(repository, mon
             return False
         return True
 
-    def trace(message, stamp):
+    def trace(message, *args):
         if "dispatch" in message:
             checked.set()
             assert release.wait(5)

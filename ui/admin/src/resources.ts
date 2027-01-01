@@ -1,4 +1,4 @@
-import type { ParallelProgress } from './materials';
+import type { JointProgress, ParallelProgress } from './materials';
 
 export type Reading = number | null | undefined;
 
@@ -103,6 +103,7 @@ export interface MonitorSettings {
 
 export interface ResourceReport {
   scheduling?: Record<string, ParallelProgress>;
+  jointProgress?: JointProgress;
   cursor: string;
   snapshotAt?: number;
   reset: boolean;

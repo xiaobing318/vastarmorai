@@ -1102,6 +1102,9 @@ def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], que
     pool = eligible | visual if visual else eligible
     semantic = knowledge_vectors.score(settings, head.revision, query, pool) if text else {}
     ranked = _rank(eligible, text, semantic, scope.topic)
+    if semantic and not semantic_activity.ranked_fragments_current():
+        semantic = {}
+        ranked = _rank(eligible, text, semantic, scope.topic)
     # The experiment can locate a hardware row without asking for its speed.
     # Never report or re-read measurements for such a platform-only request.
     measurements = not (selection.resources or selection.platform_request) or bool(_MEASURED_VALUES.search(text))

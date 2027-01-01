@@ -1069,9 +1069,62 @@ async def test_zero_model_width_and_joint_original_byte_limit(service, repo, mon
     runner.vision.parallelism = 3
     monkeypatch.setattr(knowledge_intake, "MAX_BYTES", 3)
     assert await runner.step(probe)
-    assert sorted(row["done"] for row in runner.queue.status() if row["action"] == "enrich") == [0, 1, 1]
+    rows = [row for row in runner.queue.status() if row["action"] == "enrich"]
+    assert sorted((r["done"], r["status"]) for r in rows) == [(0, "queued"), (1, "running"), (1, "running")]
     await drain(runner, probe)
     assert {row["state"] for row in store.list_entries(repo)} == {"ready"}
+
+
+async def test_single_upload_rechecks_width_between_ramp_steps_then_prepares_two_waves(service, repo):
+    runner, probe = service
+    await _parallel_batch(runner, probe, "abcdefghijklmn", 2)
+    runner.vision.capacity.limit = 4
+    before = repo.head()
+    # Use a fresh width after each completed stage group. At the limit the
+    # remaining full waves can share preparation and the same byte budget.
+    for width, done in ((2, 2), (3, 5), (4, 13), (4, 14)):
+        runner.vision.parallelism = width
+        assert await runner.step(probe)
+        assert runner.queue.next_job()["done"] == done
+        assert repo.head() == before
+    await drain(runner, probe)
+    assert repo.head().active == before.active + 1
+    assert len(store.list_entries(repo)) == 14
+
+
+async def test_independent_uploads_prepare_at_most_two_waves_and_keep_separate_commits(service, repo):
+    runner, probe = service
+    await _separate_uploads(runner, probe, "abcde")
+    runner.vision.parallelism = 2
+    runner.vision.capacity.limit = 6
+    before = repo.head()
+    assert await runner.step(probe)
+    assert repo.head() == before
+    rows = [row for row in runner.queue.status() if row["action"] == "enrich"]
+    assert sorted((r["done"], r["status"]) for r in rows) == [(0, "queued")] + [(1, "running")] * 4
+    await drain(runner, probe)
+    assert repo.head().active == before.active + 5
+    assert {row["state"] for row in store.list_entries(repo)} == {"ready"}
+
+
+async def test_peer_cancelled_during_byte_check_cannot_be_reclaimed(service, repo, monkeypatch):
+    runner, probe = service
+    await _separate_uploads(runner, probe, "ab")
+    queue = runner.queue
+    first = queue.next_job()
+    peer, = [row for row in queue.status() if row["action"] == "enrich" and row["id"] != first["id"]]
+    budget = queue._budget
+
+    def cancel(ids):
+        count = budget(ids)
+        batch = queue.batch_status(peer["batchId"])[0]
+        queue.cancel_batch(batch["id"], batch["revision"])
+        return count
+
+    monkeypatch.setattr(queue, "_budget", cancel)
+    with pytest.raises(CancelledError):
+        queue.readings(first, 2, ())
+    assert peer["id"] not in queue._running
 
 
 async def test_cross_batch_cooldowns_and_interrupted_failure_accounting(service, repo, monkeypatch):

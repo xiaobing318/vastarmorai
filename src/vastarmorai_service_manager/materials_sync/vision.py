@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, nullcontext
 import threading
+import time
 from typing import TYPE_CHECKING
 
 import httpx
@@ -31,6 +32,16 @@ class _Pause(Exception):
 
 class _Unreleased(Exception):
     """No further automatic inference is safe during this run."""
+
+
+UNRELEASED_REASON = "无法确认后台推理槽归属或释放，自动识别已暂停。请停止服务后重新启动"
+
+
+def mark_unreleased(vision, embedding):
+    """Seal both pools if a foreground or background producer could still be running."""
+    if ledger := getattr(embedding, "joint", None):
+        ledger.quarantine("vision")
+    vision.unreleased = True
 
 
 class VisionRuntime:
@@ -79,7 +90,7 @@ class VisionRuntime:
         self.backfill = threading.Event()
         self.ocr_changed = threading.Event()
         self.dispatch = Dispatcher(self)
-        self.capacity = Capacity(self)
+        self.capacity = Capacity(self, joint=getattr(scheduler.embedding, "joint", None))
         self.capacity.publish()
 
     @property
@@ -102,6 +113,8 @@ class VisionRuntime:
 
     def begin_stop(self) -> None:
         self._stop.set()
+        if self.capacity.joint:
+            self.capacity.joint.withdraw("vision")
 
     def stop(self, deadline: float | None = None) -> None:
         self.begin_stop()
@@ -115,6 +128,12 @@ class VisionRuntime:
 
     def _progress_locked(self):
         progress = dict(self._progress)
+        if self.unreleased:
+            # Reader verification can fail outside a background wave. Keep the
+            # live request list while preventing later reports from hiding the fence.
+            progress.update(reasonCode="unreleased", reason=UNRELEASED_REASON, unreleased=1,
+                            parallelTarget=0, parallelBudget=0, recalibrate="", **self.capacity.reason(""))
+            return progress
         if progress["parallelTarget"] > 1 and self.capacity.stale():
             progress.update(parallelTarget=1, **self.capacity.reason("telemetry_stale"))
         elif progress.get("purpose") and progress["parallelTarget"] > 1:
@@ -140,7 +159,8 @@ class VisionRuntime:
                     progress["reason"] = "当前预设未配置视觉投影，仍可处理文字"
                 else:
                     progress.pop("reasonCode")
-            return {"visionStatus": self._status, "visionProgress": progress, "reasoning": reasoning}
+            status = "unavailable" if progress["unreleased"] else self._status
+            return {"visionStatus": status, "visionProgress": progress, "reasoning": reasoning}
 
     def _read_name(self) -> str:
         preset = checked_path(self.manager.directory / "models.ini")
@@ -218,15 +238,20 @@ class VisionRuntime:
     def execution_for(self, purpose: str) -> dict[str, str]:
         return reasoning_policy.execution(self._inputs, self.effort(purpose), purpose=purpose)
 
-    def outbound(self, execution: Execution, actual: str) -> None:
+    def outbound(self, execution: Execution, actual: str, until_ns: int) -> int | None:
+        """Commit the wire level only after the final generation and lease checks."""
         with self._lock:
             if self.superseded(execution) or actual != (execution.effort or "webui-max"):
                 raise _Pause
+            sent = time.monotonic_ns()
+            if until_ns and sent >= until_ns:
+                return None
             self._progress.update(reasoningEffort=actual, stage=execution.stage)
             if execution.stage == "confirm":
                 self._confirmation = dict(effort=actual, reason=execution.reason or "使用最高档复查原件是否有有效信息")
             else:
                 self._actual[execution.stage] = actual
+            return sent
 
     def superseded(self, execution: Execution) -> bool:
         return (execution.generation != self._stage_epoch[execution.stage]
@@ -245,6 +270,10 @@ class VisionRuntime:
                 self._progress["reasonCode"] = reason_code
             if "active" in updates:
                 self._progress["parallelActive"] = updates["active"]
+            if status == "ready" and self.capacity.joint:
+                self.capacity.joint.withdraw("vision")
+            if updates.get("requests") == []:
+                self._progress["parallelSubmitted"] = 0
             self._progress.update(reason=reason, **updates)
 
     def _allowed(self) -> bool:
@@ -271,11 +300,12 @@ class VisionRuntime:
         return ""
 
     @contextmanager
-    def _reserve(self):
+    def _reserve(self, *, revision=None):
         # A drain waits for stream cancellation and the short private cache
         # transaction. The update slot stays free so a switch can preempt us.
         with self.writes.condition:
-            if not self._allowed() or not self.scheduler.embedding.vision_allowed(reserve=True, background=True):
+            if not self._allowed() or not self.scheduler.embedding.vision_allowed(
+                    reserve=True, background=True, revision=None if self.capacity.testing else revision):
                 raise _Pause
             self.writes.active += 1
         try:
@@ -380,6 +410,18 @@ class VisionRuntime:
         if not await probe.ready(idle):
             raise _Pause
         try:
+            # Reusing a confirmed binding needs only a read of the preset and
+            # the router's existing worker. Do not interrupt each index batch
+            # for a capability probe that will immediately return cached data.
+            if (self.scheduler.embedding.enabled and not self.capacity.testing
+                    and self.current() and not self.capacity.changed()):
+                with self._reserve(revision=self.repository.head().revision):
+                    preset = checked_path(self.manager.directory / "models.ini")
+                    stamp = digest(preset.read_text(encoding="utf-8-sig"))
+                    if (stamp == self._weights_preset and await model.resident(self.target) == self._resident
+                            and self.current() and not self.capacity.changed()):
+                        return self.identities
+            # Loading, rebinding and inspecting capabilities still run alone.
             with self._reserve():
                 preset = checked_path(self.manager.directory / "models.ini")
                 text = preset.read_text(encoding="utf-8-sig")
@@ -401,6 +443,8 @@ class VisionRuntime:
                         self._actual.clear()
                         self._confirmation = None
                     self._resident = None
+                    for field in ("candidates", "compatible", "preparedWidth", "width", "parallelSubmitted"):
+                        self._progress.pop(field, None)
                     self._verified_parallel = 1
                     self.identities = {}
                     self.execution = {}
@@ -466,6 +510,8 @@ class VisionRuntime:
             if self.capacity.parallel != parallel:
                 with self._lock:
                     self._resident = None
+                    for field in ("candidates", "compatible", "preparedWidth", "width", "parallelSubmitted"):
+                        self._progress.pop(field, None)
                     self._verified_parallel = 1
                 await self.capacity.close()
                 raise _Pause("等待重新核验模型槽数")
@@ -491,7 +537,7 @@ class VisionRuntime:
         from . import reviews, vision_ocr
 
         repository = self.repository
-        with self._reserve():
+        with self._reserve(revision=repository.head().revision):
             if not self.current("ocr"):
                 raise _Pause
             width = self.capacity.width("ocr")
@@ -613,6 +659,8 @@ class VisionRuntime:
                     finished = (revision, self._resident, self._bound_epoch)
             except (_Pause, StaleRevision) as exc:
                 if isinstance(probe, ActivityProbe) and not self._allowed():
+                    if self.capacity.joint:
+                        self.capacity.joint.withdraw("vision")
                     probe.pause()
                 if not self.unreleased:
                     reason = str(exc) if isinstance(exc, _Pause) else ""

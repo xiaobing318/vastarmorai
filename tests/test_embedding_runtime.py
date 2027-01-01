@@ -98,31 +98,28 @@ def test_reloading_waits_for_a_turn_taken_during_unavailability(monkeypatch):
     assert not engine._await_vision_release()
 
 
-@pytest.mark.parametrize("device,allow,background,overlap", [
-    ("ROCm0", True, True, False), ("CPU", False, True, False), ("CPU", True, False, False),
-    ("CPU", True, True, False),
-])
-def test_cpu_and_gpu_indexes_both_exclude_background_vision(device, allow, background, overlap):
+@pytest.mark.parametrize("device", ["ROCm0", "CPU"])
+@pytest.mark.parametrize("revision", ["published", None])
+def test_only_pinned_background_turns_can_share_a_revision(device, revision):
     engine = EmbeddingRuntime(True, Mock())
     engine._writes = Writes()
-    vision = SimpleNamespace(allow_embedding_overlap=allow)
-    engine._scheduler = SimpleNamespace(available=True, settings=lambda: {}, vision=vision)
+    engine._scheduler = SimpleNamespace(available=True, settings=lambda: {})
     engine._placement("local", device, 3, "")
-    engine._report("ready", 2, 2, "")
+    engine._report("building", 1, 2, "")
     gate, index = Mock(), Mock()
     gate.ready.return_value = True
-    assert engine.vision_allowed(reserve=True, background=background)
+    assert engine.vision_allowed(reserve=True, background=True, revision=revision)
     engine._advance_knowledge(index, gate)
-    assert index.advance.called is overlap
-    assert engine._idle(gate) is overlap
-    assert engine.vision_allowed(background=background) is overlap
+    assert index.advance.called == bool(revision)
+    assert engine._idle(gate) == bool(revision)
+    engine._pin_batch("different")
+    assert not engine._idle(gate)
+    assert engine.vision_allowed(background=True)  # Do not preempt the active vision owner.
     engine.release_vision()
     assert engine._idle(gate)
     assert not engine.vision_allowed(reserve=True)
-    assert not engine.vision_allowed(reserve=True, background=True)
-    vision.allow_embedding_overlap = False
-    assert not engine.vision_allowed(background=True)
-    engine.release_vision()
+    assert not engine.vision_allowed(reserve=True, background=True, revision="published")
+    engine._pin_batch(None)
 
 
 def test_knowledge_lease_survives_unrelated_release_and_rechecks_idle_between_chunks():
@@ -135,12 +132,14 @@ def test_knowledge_lease_survives_unrelated_release_and_rechecks_idle_between_ch
     gate, index = Mock(), Mock()
     gate.ready.return_value = True
 
-    def advance(idle):
+    def advance(idle, *, batch_revision, expected_revision):
+        batch_revision("published")
         assert idle() and not engine.vision_allowed(reserve=True, background=True)
         gate.ready.return_value = False
         assert not idle()
         engine.release_vision()
         assert not engine.vision_allowed(reserve=True)
+        batch_revision(None)
 
     index.advance.side_effect = advance
     engine._advance_knowledge(index, gate)
@@ -328,7 +327,8 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         retired.set()
         acknowledged.wait(5)
 
-    def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor, parallelism, indexed_revision):
+    def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor, parallelism, indexed_revision,
+                  batch_revision, readers_ready):
         assert parallelism.snapshot()["parallelLimit"] == 6
         assert parallelism() == 1
         assert worker.capacity_identity()[:3] == ["ROCm1" if counter == 1 else "CPU", "custom", 1024]
@@ -364,7 +364,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
 
         monkeypatch.setattr(embedding_runtime._HealthMonitor, "__call__", unhealthy)
         monkeypatch.setattr(embedding_runtime, "_HEALTH_INTERVAL", 0.01)
-    resident = (11111, 201, 1.5)
+    resident = (11111, 201, 2.5)
     monkeypatch.setattr(embedding_runtime, "_wait_ready", lambda *_: resident)
 
     def check_resident(*_):
@@ -418,6 +418,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert trace[2] == ("release", "embedding", None)
         assert trace[3][2] is None and current_embedding(settings).pid == 102
         assert current_embedding(settings).parallel == 8
+        assert current_embedding(settings).worker_pid == resident[1]
         assert current_embedding(settings).input_bytes == 512
         assert current_embedding(settings).digest == "b" * 64
         assert len(set(caches)) == 2
@@ -498,7 +499,7 @@ def loading_worker(tmp_path, monkeypatch):
     preset = embedding_model.Preset("encoder", (weight,), (path,),
                                     {**embedding_model._CAPACITY, "kv-unified": "true"}, 512, profile)
     gpu = Mock(label="GPU")
-    resident = (11111, 201, 1.5)
+    resident = (11111, 201, 2.5)
     manager.spawn.return_value = Mock(record={"pid": 100, "createTime": 1.0})
     monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
     monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])

@@ -6,6 +6,8 @@ from functools import cached_property
 from time import monotonic
 from typing import Any
 
+from .config import EmbeddingSettings
+
 
 CATEGORY_DIRECTORIES = {
     "Products": "Products",
@@ -28,12 +30,39 @@ class _ProductTarget:
 
 
 class _SemanticBudget:
-    """Created once per query and retained by dataclass replacements for its scopes."""
+    """One search worker owns this budget across scopes, hints and revision retries."""
+
+    def __init__(self, seconds: float = 0.250, *, outer: float = float("inf")):
+        self.seconds = seconds
+        self.outer = outer
+        self.model: EmbeddingSettings | None = None
+        self.probe_start_ns: int | None = None
+        self.probe_end_ns: int | None = None
+        self.pressure: tuple[int, int] | None = None
 
     @cached_property
-    def deadline(self) -> float:
+    def start(self) -> float:
         # Start the clock after lexical retrieval, only when expansion is attempted.
-        return monotonic() + 0.250
+        return monotonic()
+
+    def _after_ns(self, seconds: float) -> int:
+        # Add the interval as an integer. At long uptimes, converting both ends
+        # independently can make a 450 ms window appear one nanosecond too long.
+        if self.outer < self.start + seconds:
+            return round(self.outer * 1_000_000_000)
+        return round(self.start * 1_000_000_000) + round(seconds * 1_000_000_000)
+
+    @property
+    def original_deadline_ns(self) -> int:
+        return self._after_ns(self.seconds)
+
+    @property
+    def deadline_ns(self) -> int:
+        return self._after_ns(2.0) if self.pressure and any(self.pressure) else self.original_deadline_ns
+
+    @property
+    def deadline(self) -> float:
+        return self.deadline_ns / 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)

@@ -270,7 +270,7 @@ def test_gateway_capacity_round_trip_preserves_unrelated_settings_and_requires_r
     assert "private-value" not in json.dumps(before)
     assert before["revision"] == store.snapshot()["revision"]
     assert before["defaults"] == {
-        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 8,
+        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 16,
         "modelRequestBodyTimeoutSeconds": 120, "enableCorsProxy": False,
     }
     assert before["ranges"] == {

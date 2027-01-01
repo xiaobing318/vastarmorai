@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,8 +10,17 @@ import pytest
 from tests import pixel_permissions
 from tests.fixtures.manual_vectors import settings, repository, _publish, _worker, _official, _png
 from vastarmorai_mcp_materials import embedding_client, knowledge, knowledge_vectors as vectors, pixel_access, retrieval
-from vastarmorai_mcp_materials import semantic_activity
+from vastarmorai_mcp_materials import records, semantic_activity
 from vastarmorai_mcp_runtime.activity import BusinessActivity
+
+
+def _build(repository, settings):
+    worker = _worker(repository, settings, [])
+    for _ in range(8):
+        if not worker.due():
+            return
+        worker.advance(lambda: True)
+    pytest.fail("索引没有完成")
 
 
 def test_hot_cache_reuses_vectors_but_checks_thresholds_and_permissions_on_each_query(
@@ -31,15 +41,7 @@ def test_hot_cache_reuses_vectors_but_checks_thresholds_and_permissions_on_each_
     monkeypatch.setattr(embedding_client, "request_embeddings", text)
     monkeypatch.setattr(embedding_client, "request_image", image)
 
-    def build(active):
-        worker = _worker(repository, active, [])
-        for _ in range(8):
-            if not worker.due():
-                return
-            worker.advance(lambda: True)
-        pytest.fail("索引没有完成")
-
-    build(config)
+    _build(repository, config)
     assert image.call_count == 2 and text.call_count == 2
     text.return_value = [query]
 
@@ -61,7 +63,7 @@ def test_hot_cache_reuses_vectors_but_checks_thresholds_and_permissions_on_each_
     assert not rank(changed) and not website(changed)
     assert rank(replace(changed, embedding=replace(changed.embedding, min_similarity=0.55)))
     text.reset_mock()
-    build(changed)
+    _build(repository, changed)
     assert image.call_count == 4 and not text.called
     assert rank(changed) and website(changed)
     # Revoke grants during the query. Below-threshold text must not rescue a withdrawn picture.
@@ -84,9 +86,7 @@ def test_zero_similarity_survives_fact_ranking_only_for_qualified_views(settings
     text = Mock(return_value=[retrieval.checked_vector([1, 0, 0])])
     monkeypatch.setattr(embedding_client, "request_embeddings", text)
     monkeypatch.setattr(embedding_client, "request_image", Mock(return_value=retrieval.checked_vector([0, 1, 0])))
-    worker = _worker(repository, settings, [])
-    worker.advance(lambda: True)
-    assert not worker.due()
+    _build(repository, settings)
     query = "如何冷却"
 
     def search(vector, text_min, image_min):
@@ -129,7 +129,9 @@ def test_language_hint_needs_two_distinct_individually_qualified_views(settings,
     assert not check(0.85, 0.80, replace(model, image_min_similarity=0.81))
 
 
-def test_manual_query_demand_counts_only_embedding_and_shares_hint_budget(settings, repository, monkeypatch):
+@pytest.mark.parametrize("busy,late_rank", [(False, False), (True, False), (True, True)])
+def test_manual_query_demand_counts_only_embedding_and_shares_hint_budget(settings, repository, monkeypatch,
+                                                                         busy, late_rank):
     _publish(repository, _png(120), counts=(15,))
     snapshot = repository.snapshot()
     grants = pixel_permissions.fixture(repository, snapshot.head.revision)
@@ -139,20 +141,49 @@ def test_manual_query_demand_counts_only_embedding_and_shares_hint_budget(settin
     monkeypatch.setattr(embedding_client, "request_image", lambda *a, **kw: vector)
     activity = BusinessActivity(role="embedding")
     with semantic_activity.capture(activity) as trace:
-        _worker(repository, settings, []).advance(lambda: True)
+        _build(repository, settings)
     assert not trace.calls and not activity.snapshot()["embeddingEvents"]
     budgets = []
+    probe = Mock(return_value=(1, 0))
+    now = time.monotonic()
+    if busy:
+        model = replace(settings.embedding, worker_port=5679, worker_pid=9998, worker_started=settings.embedding.started + 1)
+        settings = replace(settings, embedding=model)
+        clock = SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9))
+        monkeypatch.setattr(records, "monotonic", clock.monotonic)
+        for module in (retrieval, vectors, semantic_activity):
+            monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(embedding_client, "check_generation", lambda _: None)
+        monkeypatch.setattr(embedding_client, "resident_pressure", probe)
 
     def embed(_settings, prompts, *, timeout):
+        nonlocal now
         assert activity.snapshot()["embeddingDemand"] == 1
         budgets.append(timeout)
+        now += .5
         return [retrieval.checked_vector([-1, 0, 0]) if len(budgets) == 1 else vector]
 
     monkeypatch.setattr(embedding_client, "request_embeddings", embed)
+    rank = knowledge._rank
+
+    def slow_rank(*args):
+        nonlocal now
+        now += 1.01
+        return rank(*args)
+
+    if late_rank:
+        monkeypatch.setattr(knowledge, "_rank", slow_rank)
     with semantic_activity.capture(activity) as trace:
         result = knowledge.search(settings, snapshot.head, snapshot.knowledge, "What cools the enclosure?", 3)
-    assert len(budgets) == 2 and 0 < budgets[1] < budgets[0] <= 0.45
+    if busy:
+        assert budgets == pytest.approx([2, 1.5]) and probe.call_count == 1
+        assert [call["probeStatus"] for call in trace.calls] == ["busy", "shared"]
+    else:
+        assert len(budgets) == 2 and 0 < budgets[1] < budgets[0] <= 0.45
     assert [event[2] for event in activity.snapshot()["embeddingEvents"]] == [1, 0, 1, 0]
     report = trace.report(result["results"])
+    if late_rank:
+        assert report["status"] == "timeout" and not report["scored"] and not report["returnedMatches"]
+        return
     assert report["status"] == "scored" and report["matches"] == report["returnedMatches"] == 1
     assert len(report["calls"]) == 2

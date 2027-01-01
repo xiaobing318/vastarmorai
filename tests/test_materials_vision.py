@@ -64,6 +64,26 @@ def test_non_image_data_is_rejected():
             model.raster(bad)
 
 
+async def test_reader_handoff_observes_only_actual_posts_and_keeps_plain_inference():
+    on_send = Mock()
+
+    def execute(request):
+        on_send.assert_called_once_with()
+        payload = json.loads(request.content)
+        assert payload["id_slot"] == 3 and payload["max_tokens"] == 128
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert not {"reasoning_effort", "return_progress", "reasoning_control", "on_send"} & payload.keys()
+        return httpx.Response(200, text=_stream('{"selected":[1]}'))
+
+    async with httpx.AsyncClient(base_url="http://local", transport=httpx.MockTransport(execute)) as client:
+        with pytest.raises(model.InvalidImage):
+            await model.complete(client, 3, "fixture", b"invalid", on_send=on_send)
+        on_send.assert_not_called()
+        assert await model.complete(client, 3, "fixture", max_tokens=128, json_object=True,
+                                    on_send=on_send) == '{"selected":[1]}'
+    on_send.assert_called_once_with()
+
+
 @pytest.mark.parametrize("fmt", ["PNG", "JPEG"])
 @pytest.mark.parametrize("size,expected", [
     ((2048, 1024), (1536, 768)), ((1024, 2048), (768, 1536)), ((57, 31), (57, 31)),
@@ -288,7 +308,7 @@ async def test_release_requires_repeated_idle_slot_observations(monkeypatch):
     assert probe.await_count == len(states)
 
 
-def test_index_admission_preempts_vision_before_its_next_chunk():
+def test_pending_index_does_not_interrupt_the_current_exclusive_vision_turn():
     runtime = _runtime(hybrid=True)
     index = runtime.scheduler.embedding
     index._scheduler = runtime.scheduler
@@ -298,7 +318,7 @@ def test_index_admission_preempts_vision_before_its_next_chunk():
     with runtime._reserve():
         assert not index.vision_allowed(reserve=True)
         assert not index._idle(Mock())
-        assert not runtime._allowed()
+        assert runtime._allowed()
     assert index._idle(Mock())
     index._report("ready", 4, 4, "")
     assert runtime._allowed()
@@ -333,6 +353,25 @@ def test_stop_includes_final_short_batch_flush_in_join_budget(monkeypatch):
     runtime.stop()
     flush.assert_called_once_with(runtime.repository)
     assert runtime._worker is None and not runtime.repository.vision_model
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_reader_quarantine_remains_visible_while_background_slots_drain(hybrid):
+    runtime = _runtime(hybrid)
+    runtime._resident = (10, 123, 1.5)
+    vision.mark_unreleased(runtime, runtime.scheduler.embedding)
+    for active in (1, 0):
+        requests = [{"slot": 2}] if active else []
+        runtime._report("running" if active else "ready", active=active, requests=requests)
+        runtime.capacity.publish("automatic")
+        snapshot = runtime.snapshot()
+        progress = snapshot["visionProgress"]
+        assert snapshot["visionStatus"] == "unavailable"
+        assert progress == runtime.scheduling()[1]
+        assert progress["unreleased"] == 1 and progress["reasonCode"] == "unreleased"
+        assert progress["parallelTarget"] == progress["parallelBudget"] == 0
+        assert progress["parallelActive"] == active and progress["requests"] == requests
+        assert "重新启动" in progress["reason"]
 
 
 @pytest.fixture
@@ -437,6 +476,29 @@ async def test_conflicting_capacity_profile_cannot_fall_back_to_one_lane(managed
     with pytest.raises(vision._Pause, match="槽数"):
         await runtime.prepare(probe)
     assert not runtime.current() and runtime.capacity.profile is None
+
+
+async def test_rechecking_a_bound_worker_yields_only_for_an_incompatible_index(managed_pipeline):
+    runtime, probe, _ = managed_pipeline
+    identities = await runtime.prepare(probe)
+    index = runtime.scheduler.embedding
+    index.enabled = True
+    index.status = "building"
+    index._pin_batch("rev")
+    assert await runtime.prepare(probe) == identities
+    assert not index._vision_waiting and not runtime.writes.active
+    model.capabilities.assert_awaited_once()
+    model.resident.return_value = (10, 124, 1.6)
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    assert index._vision_waiting > 0 and not runtime.writes.active
+    model.capabilities.assert_awaited_once()
+    index._pin_batch(None)
+    await runtime.prepare(probe)
+    assert model.capabilities.await_count == 2
+    index._pin_batch("another-revision")
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
 
 
 async def test_effort_changes_only_execution_identity_for_both_processors(managed_pipeline, monkeypatch):

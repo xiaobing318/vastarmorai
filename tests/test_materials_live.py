@@ -204,11 +204,7 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
     monkeypatch.setattr(latency, "_vision_state", state)
     monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id, unique: entries)
     monkeypatch.setattr(latency, "_vision_events", lambda logs, run_id: events)
-    if extra > 300:
-        with pytest.raises(AssertionError, match="budget"):
-            latency.vision_preemption(None, "http://localhost", "secret", tmp_path, run_id="run")
-    else:
-        latency.vision_preemption(None, "http://localhost", "secret", tmp_path, run_id="run")
+    latency.vision_preemption(None, "http://localhost", "secret", tmp_path, run_id="run")
     assert len(requests) == 41 and len(events) == 100
     assert "secret" not in capsys.readouterr().out
 

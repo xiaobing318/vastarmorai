@@ -10,6 +10,7 @@ import time
 
 from vastarmorai_mcp_runtime.paths import checked_path
 
+from .. import model_cpu
 from ..resource_models import slot_usage
 from . import reasoning_policy
 from . import vision_calibration as cache
@@ -31,6 +32,8 @@ _REASONS = {
     "automatic": "按实测资源自动评估并发容量",
     "device_changed": "显卡或模型实例已变化，等待重新核实",
     "foreground_pressure": "按前台需求调整后台额度",
+    "foreground_suspended": "暂停新发，等待前台排队消退和槽位归属稳定",
+    "joint_capacity": "双模型联合资源准入限制",
     "failure_backoff": "模型处理失败，降低并发重试",
     "unsupported": "无法核实 GPU 容量或槽位配置，使用单路",
     "testing": "隔离测量中",
@@ -65,7 +68,8 @@ def _supports_calibration(vision) -> bool:
                                  validate_files=False)
         running = checked_path(vision.manager.directory / "models.ini").read_text(encoding="utf-8-sig")
         if (running.splitlines() != expected.splitlines()
-                or config.raw["llamaServer"]["arguments"] != defaults["llamaServer"]["arguments"]):
+                or config.raw["llamaServer"]["arguments"] != defaults["llamaServer"]["arguments"]
+                or not config.raw["llamaServer"].get("partitionCpu", True)):
             return False
         if not vision.scheduler.embedding.enabled:
             return True
@@ -80,9 +84,11 @@ def _supports_calibration(vision) -> bool:
         return False
 
 
-def _binding(profile, identities, allocation=()):
+def _binding(profile, identities, allocation=(), *, cpu=None):
     # Co-resident workloads affect live telemetry, never the identity of this model.
     values = ["generation-4", profile.fingerprint, allocation, identities["text"], identities.get("visual", "")]
+    if cpu:
+        values.append(cpu)
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -124,6 +130,7 @@ class _Track:
     completed: int = 0
     stable: int = 0
     qualified: int = 1
+    measured: bool = False
     peak: resources.PeakCost = field(default_factory=lambda: resources.PeakCost(shared_pool=True))
     trials: dict[int, dict] = field(default_factory=dict)
 
@@ -136,8 +143,9 @@ class _Track:
         self.stable = 0
 
 
-class Measurement:
+class Measurement(resources.WorkerPeak):
     def __init__(self, sample, width, binding=""):
+        super().__init__(sample)
         self.binding = binding
         self.shared = False
         self.assigned = set()
@@ -145,11 +153,7 @@ class Measurement:
         self.foreground_busy = False
         self.foreground_peak = None
         self.start = time.monotonic()
-        self.sample = sample
-        self.previous = sample
-        self.vram = [0] * len(sample.vram_free)
-        self.ram = self.tokens = self.peak = 0
-        self.cpu = 0.0
+        self.tokens = self.peak = 0
         self.width = width
         self.tail = None
         self.purposes = set()
@@ -166,18 +170,8 @@ class Measurement:
                                 zip(peak, baseline, sample.worker.vram, strict=True)]
 
     def update(self, sample, requests):
-        # A host free-memory or CPU delta also includes unrelated processes.
-        # Use it to reject unsafe dispatches now, never as permanent per-lane cost.
-        before, latest = getattr(self.sample, "worker", None), getattr(sample, "worker", None)
-        if before and latest:
-            self.observe_foreground(sample)
-            self.vram = [max(peak, now - initial) for peak, initial, now in
-                         zip(self.vram, before.vram, latest.vram, strict=True)]
-            self.ram = max(self.ram, latest.rss - before.rss)
-            elapsed = (sample.sampled_ns - self.previous.sampled_ns) / 1e9
-            if elapsed > 0 and self.previous.worker:
-                self.cpu = max(self.cpu, (latest.cpu_seconds - self.previous.worker.cpu_seconds) / elapsed)
-        self.previous = sample
+        self.observe_worker(sample)
+        self.observe_foreground(sample)
         self.purposes.update(r["purpose"] for r in requests)
         active = sum(r["streaming"] for r in requests)
         self.peak = max(active, self.peak)
@@ -194,12 +188,17 @@ class Measurement:
 class Capacity:
     """Owned by the main model loop, with a separate ramp per execution binding."""
 
-    def __init__(self, vision):
+    def __init__(self, vision, *, joint=None):
         self.vision = vision
+        self.joint = joint
+        self._grant = None
         self.limit = self.target = 1
         self._budget = None
         self._demand = 0
+        self._activity = 0
+        self._admitted_demand = 0
         self._waiting = 0
+        self._suspended = False
         self._tracks = {}
         self._unmeasured = None
         self._reason = ""
@@ -219,14 +218,22 @@ class Capacity:
     def parallel(self):
         return self.profile.parallel if self.profile else getattr(self.vision, "_verified_parallel", 1) or 1
 
-    def set_pressure(self, limit: int, foreground: int, waiting: int = 0):
+    def set_pressure(self, limit: int, foreground: int, waiting: int = 0, *, suspended=False, activity=None):
         """A zero-token grant blocks even singleton fallbacks and pre-claimed work."""
         budget = max(0, min(limit, background_limit(self.parallel, foreground)))
-        if (self._budget, self._demand, self._waiting) == (budget, foreground, waiting):
+        if activity is not None and activity != self._activity:
+            self._activity = activity
+            if self.measurement:
+                self.measurement.shared = True
+                self.measurement.account_pool(None, False)
+                if self.joint:
+                    self.joint.foreground("vision")
+        if (self._budget, self._demand, self._waiting, self._suspended) == (budget, foreground, waiting, suspended):
             return
+        self._suspended = suspended
         self._budget, self._demand, self._waiting = budget, foreground, waiting
         self._share()
-        if not budget:
+        if not budget and not suspended:
             for track in self._tracks.values():
                 track.reset()
             if self._tracks:
@@ -278,10 +285,14 @@ class Capacity:
         budget = background_limit(self.parallel, 0) if self._budget is None else self._budget
         if self._invalidated:
             reason = "device_changed"
+        elif self._suspended:
+            reason = "foreground_suspended"
         elif self._budget is not None and budget < self.target:
             reason = "foreground_pressure"
         elif self._resource_wait:
             reason = "resource_pressure"
+        elif self.joint and (limit := self.joint.limit("vision")) is not None and limit < self.target:
+            reason = "joint_capacity"
         with self.vision._lock:
             self.vision._progress.update(parallelLimit=self.limit, parallelTarget=self.width(),
                                          parallelBudget=budget, parallelForeground=self._demand,
@@ -290,13 +301,20 @@ class Capacity:
                                          **self.reason(reason or self.status))
 
     def changed(self):
+        return self._worker_changed() or self._grant is not None and self._grant.revoked
+
+    def _worker_changed(self):
         return self._invalidated or self._worker is not None and self._worker != self.vision._resident
 
     async def close(self):
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
-        self.__init__(self.vision)
+        if self.joint:
+            self.joint.clear("vision")
+            if self._grant is not None:
+                self.joint.release(self._grant, False)
+        self.__init__(self.vision, joint=self.joint)
         self.publish()
 
     async def start(self):
@@ -317,7 +335,8 @@ class Capacity:
             if not getattr(self.vision.manager, "_allow_live", False):
                 raise ValueError("主模型有无法核实的隐式配置")
             allocation = await asyncio.to_thread(resources.allocation, self._worker, profile.pci)
-            self.key = _binding(profile, self.vision._inputs or self.vision.execution, allocation)
+            self.key = _binding(profile, self.vision._inputs or self.vision.execution, allocation,
+                                cpu=model_cpu.binding(self.vision.manager))
             self._bind_purposes()
             if self.root:
                 self.status = "testing"
@@ -337,7 +356,8 @@ class Capacity:
                     self._tracks[binding] = _Track(max(trials, default=self.limit), trials=trials)
                 if self.status in ("invalid", "missing"):
                     self._reproducible = await asyncio.to_thread(_supports_calibration, self.vision)
-            sampler = resources.Sampler(profile, worker=self._worker)
+            sampler = resources.Sampler(profile, worker=self._worker,
+                                        cpus=model_cpu.assigned(self.vision.manager, "llama"))
             try:
                 await asyncio.to_thread(sampler.sample)
                 await asyncio.sleep(0.25)
@@ -381,7 +401,7 @@ class Capacity:
                 p, flags | os.O_NOFOLLOW, 0o600)) as stream:
             stream.write(json.dumps(dict(key=self.key, **data), allow_nan=False) + "\n")
 
-    def allowed(self, sample, tier, *, running=False, expanding=False):
+    def allowed(self, sample, tier, *, running=False, expanding=False, singleton=False):
         # The sample already excludes resident weights. While a wave is running,
         # only reserve the portion of the measured peak not yet reflected in free memory.
         base = self.measurement.sample if running else sample
@@ -392,7 +412,12 @@ class Capacity:
             return False
         if min(sample.ram_free, base.ram_free - tier["ram"]) < 2 * 1024 * _MIB:
             return False
-        return sample.cpu_free >= 1 and (running and not expanding or base.cpu_free >= 1 + max(1, tier["cpu"]))
+        pool_cost = tier.get("poolCpu", tier["cpu"])
+        if running and expanding and not sample.pool_room(
+                pool_cost, accounted=0 if self.measurement.shared else self.measurement.pool_accounted):
+            return False
+        return sample.cpu_free >= 1 and (running and not expanding or resources.cpu_room(
+            base, tier["cpu"], pool_cost=pool_cost, idle_singleton=singleton and not self._demand))
 
     def _tier(self, binding, width):
         """Use measured peaks as minima, including those from optional manual trials."""
@@ -402,6 +427,10 @@ class Capacity:
         cards = len(self.profile.pci)
         tier = track.peak.estimate(width, cards)
         tier.update(foreground=[256 * _MIB] * cards, tokens=8192)
+        # Native lanes share the pinned thread pool. Keep the independent
+        # host estimate and every manual calibration floor in force.
+        if self.latest and self.latest.pool_cores:
+            tier["poolCpu"] = max(track.peak.pool_cpu(width), track.trials.get(width, {}).get("cpu", 0))
         if measured := track.trials.get(width):
             for k in ("ram", "cpu", "tokens"):
                 tier[k] = max(tier[k], measured[k])
@@ -451,6 +480,16 @@ class Capacity:
             # A blocked sampler cannot publish an explicit failure during the gap.
             self.refresh(None)
         self.latest = sample
+        if self.measurement:
+            requests = self.vision._progress.get("requests", [])
+            self.measurement.account_pool(sample, not self.measurement.shared and any(
+                r.get("accepted") for r in requests))
+        if self.joint:
+            if self._invalidated:
+                self.joint.clear("vision")
+            else:
+                self.joint.refresh("vision", self.profile, self._worker, sample,
+                                   pool_accounted=self.measurement.pool_accounted if self.measurement else 0)
         if sample is None:
             self._streaks = {}
             self.target = 1
@@ -481,7 +520,7 @@ class Capacity:
                     self.set_test_limit()
                     check = time.monotonic() + 1
                 sample = await asyncio.to_thread(sampler.sample)
-                if self.changed() or not self.vision.current():
+                if self._worker_changed() or not self.vision.current():
                     # Even a quick return to the same placement needs a fresh binding.
                     self._invalidated = True
                     self.refresh(None)
@@ -504,11 +543,13 @@ class Capacity:
     def width(self, purpose=None, channel=None):
         if self._budget == 0 or self._invalidated or self._resource_wait:
             return 0
-        if self.stale():
-            return 1
-        limit = min(self.limit, self.target)
+        limit = 1 if self.stale() else min(self.limit, self.target)
         if self._budget is not None:
             limit = min(limit, self._budget)
+        if self.joint and (bound := self.joint.limit("vision")) is not None:
+            limit = min(limit, bound)
+        if limit <= 1:
+            return limit
         if not purpose or self.testing:
             return limit
         if self._tracks:
@@ -520,21 +561,22 @@ class Capacity:
         binding = self.binding(purpose, channel)
         return max((n for n, tier in self.tiers.items() if n <= limit and binding in tier["bindings"]), default=1)
 
-    def _fits(self, rows, costs, slots=None, tier=None, *, empty=False):
+    def _fits(self, rows, costs, slots=None, tier=None, *, foreground=None):
         if not self.profile:
             return len(costs) == 1
         growth = (tier or {}).get("tokens", 8192)
-        return fits(self.profile, rows, costs, growth, slots=slots, foreground=0 if empty else self._demand)
+        return fits(self.profile, rows, costs, growth, slots=slots,
+                    foreground=self._demand if foreground is None else foreground)
 
     def exceeds_empty_pool(self, rows, cost):
         if (not self.profile or self.profile.parallel != len(rows)
                 or not all(r.get("n_ctx", 0) > 0 for r in rows.values())):
             return False
         empty = {slot: {"n_ctx": row["n_ctx"], "is_processing": False} for slot, row in rows.items()}
-        return not self._fits(empty, [cost], empty=True)
+        return not self._fits(empty, [cost], foreground=0)
 
     def begin(self, rows, costs, *, purpose=None, slots=None, channel=None):
-        if self.changed() or not costs:
+        if self.changed() or not costs or self._grant is not None:
             return 0
         binding = self.binding(purpose, channel)
         candidate = min(len(costs), self.width(purpose, channel))
@@ -545,15 +587,24 @@ class Capacity:
             if width > 1 and (not tier or not self.allowed(self.latest, tier)
                               or not self._tracks and self._streaks is not None and self._streaks.get(width) != 3):
                 continue
-            if width == 1 and self._tracks and tier and not self.stale() and not self.allowed(self.latest, tier):
+            if (width == 1 and self._tracks and tier and not self.stale()
+                    and not self.allowed(self.latest, tier, singleton=True)):
                 self.publish("resource_pressure")
                 return 0
             if not self._fits(rows, costs[:width], slots, tier):
                 continue
+            if self.joint:
+                track = self._tracks.get(binding)
+                standalone = self.testing or self.stale() or not track or not track.measured
+                self._grant = self.joint.reserve("vision", width, None if standalone else tier)
+                if self._grant is None:
+                    self.publish("joint_capacity")
+                    return 0
             if width < candidate:
                 self.publish("batch_pressure")
             elif self.target == self.limit:
                 self.publish()
+            self._admitted_demand = self._demand
             if self.stale():
                 # A safe singleton without a baseline can fail, but cannot
                 # contribute a resource measurement or promotion credit.
@@ -566,6 +617,17 @@ class Capacity:
             return width
         self.publish("context_exceeded" if self.exceeds_empty_pool(rows, costs[0]) else "context_wait")
         return 0
+
+    def authorized(self):
+        """Recheck the same reservation before each send without cancelling active lanes."""
+        return (not self.changed() and self._budget != 0 and not self._resource_wait
+                and (not self.joint or self._grant is not None and self.joint.valid(self._grant)))
+
+    def can_submit(self, rows, costs, slots):
+        """Apply the latest foreground reservation only to requests still to be sent."""
+        wave = self.measurement
+        tier = self._tier(wave.binding, wave.width) if wave else None
+        return bool(costs) and self._fits(rows, costs, slots, tier)
 
     def guard(self, rows, costs, slots=None):
         if self.changed() or self._resource_wait:
@@ -588,10 +650,24 @@ class Capacity:
         tier = self._tier(wave.binding, wave.width) if wave else None
         if len(costs) > 1 and (not tier or self.stale() or not self.allowed(self.latest, tier, running=True)):
             return False
-        return self._fits(rows, costs, slots, tier)
+        # Pending foreground demand cannot invalidate work on an unchanged
+        # snapshot. Actual new prompts and their growth are still charged.
+        return self._fits(rows, costs, slots, tier, foreground=self._admitted_demand)
 
-    def end(self, success, *, failure=False):
+    def end(self, success, *, failure=False, deferred=False):
         wave = self.measurement
+        if self._grant is not None:
+            grant = self._grant
+            mixed = self.joint.release(grant, None if deferred and not failure else success and not failure)
+            self._grant = None
+            if (success or deferred) and grant.revoked:
+                # A peer can retire between the final model check and release.
+                from .vision import _Pause
+
+                self._unmeasured = self.measurement = None
+                raise _Pause
+            if wave and mixed:
+                wave.shared = True
         track = self._tracks.get(wave.binding if wave else self._unmeasured)
         self._unmeasured = None
         if failure and track:
@@ -610,7 +686,9 @@ class Capacity:
                                             wave.width, wave.peak, report["elapsedMs"], report["tailMs"])
             if track and not self.stale():
                 if not wave.shared and (success or failure):
-                    track.peak.observe(wave.width, wave.vram, wave.ram, wave.cpu)
+                    track.peak.observe(wave.width, wave.vram, wave.ram, wave.cpu, completed=success and not failure)
+                    if success and wave.previous is not wave.sample and getattr(wave.previous, "worker", None):
+                        track.measured = True
                 if success and not failure and self._budget != 0 and track.width >= track.qualified:
                     track.completed = min(track.width, track.completed + wave.width)
                     self._advance(wave.binding, track)
@@ -619,10 +697,12 @@ class Capacity:
                 self.vision.scheduler.log.debug(
                     "materials-vision-capacity binding=%s success=%s width=%d target=%d stable=%d "
                     "cpuFree=%.2f workerCpu=%.2f nextCpu=%.2f ramFree=%d workerRam=%d nextRam=%d "
-                    "vramFree=%s workerVram=%s nextVram=%s",
+                    "vramFree=%s workerVram=%s nextVram=%s poolCores=%s poolFree=%s poolAccounted=%.2f nextPoolCpu=%s",
                     wave.binding, success, wave.width, track.width, track.stable,
                     self.latest.cpu_free, wave.cpu, next_tier["cpu"], self.latest.ram_free, wave.ram,
-                    next_tier["ram"], self.latest.vram_free, wave.vram, next_tier["vram"])
+                    next_tier["ram"], self.latest.vram_free, wave.vram, next_tier["vram"],
+                    self.latest.pool_cores or None, self.latest.pool_free if self.latest.pool_cores else None,
+                    wave.pool_accounted, next_tier.get("poolCpu"))
                 self.publish("failure_backoff" if failure else "automatic")
             self.measurement = None
             if self.root:

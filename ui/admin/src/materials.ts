@@ -220,11 +220,23 @@ export interface ParallelProgress {
   parallelLimit?: number;
   parallelTarget?: number;
   parallelActive?: number;
+  parallelSubmitted?: number;
   parallelBatch?: number;
   parallelReason?: string;
   parallelReasonCode?: string;
   active?: number;
   waiting?: number;
+  candidates?: number;
+  compatible?: number;
+  preparedWidth?: number;
+  width?: number;
+}
+
+export interface JointProgress {
+  mode: 'solo' | 'shared' | 'rotation' | 'blocked';
+  vision: number;
+  embedding: number;
+  reason?: string;
 }
 
 export interface Overview extends Versions {
@@ -265,6 +277,7 @@ export interface Overview extends Versions {
   hybridStatus?: 'disabled' | 'starting' | 'waiting' | 'paused' | 'building' | 'ready' | 'unavailable';
   indexProgress?: { done: number; total: number; reason: string };
   embeddingProgress?: ParallelProgress;
+  jointProgress?: JointProgress;
   knowledgeIndex?: KnowledgeStatus['knowledgeIndex'] | null;
   embeddingModel: string;
   embeddingDevice: string;
@@ -368,6 +381,8 @@ const schedulingReasons: Record<string, [string, string]> = {
   invalid: ['校准记录失效，自动评估并发容量', 'Calibration is no longer valid. Adjusting concurrency automatically.'],
   automatic: ['自动评估并发容量', 'Adjusting concurrency automatically'],
   foreground_pressure: ['按前台需求调整后台额度', 'Adjusting the background limit for foreground demand'],
+  foreground_suspended: ['暂停新发，等待前台排队消退和槽位归属稳定', 'Dispatch paused until the foreground queue clears and slot ownership is verified'],
+  joint_capacity: ['受双模型可用资源限制', 'Limited by the resources available to both models'],
   failure_backoff: ['模型处理失败，降低并发重试', 'Retrying with fewer requests after a model failure'],
   device_changed: ['显卡或模型实例已变化，等待重新核实', 'Waiting to verify a changed GPU or model instance'],
   release_slow: ['让出槽位用时较长，缩小批次', 'Reducing batch size because slots took too long to free up'],

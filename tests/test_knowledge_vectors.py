@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import CancelledError
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, replace
+from hashlib import sha256
 import json
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -21,6 +24,118 @@ from vastarmorai_mcp_materials import database, embedding_client as client, know
 from vastarmorai_mcp_materials.config import current_embedding
 from vastarmorai_service_manager.materials_sync import embedding_model, embeddings, knowledge_embeddings, knowledge_store
 from vastarmorai_service_manager.request_gate import Writes
+
+
+def _drain(worker):
+    for _ in range(12):
+        if not worker.due():
+            return
+        worker.advance(lambda: True)
+    pytest.fail("索引未完成")
+
+
+def test_two_sources_share_the_same_revision_and_alternate_without_sleep(settings, repository, monkeypatch):
+    _publish(repository, b"sample", visual=False)
+    revision = repository.head().revision
+    service = replace(settings.embedding, input_bytes=16, document_template="{text}", query_template="{query}")
+    index = _worker(repository, replace(settings, embedding=service), [])
+    sends, pins, sleeps = [], [], []
+    vector = retrieval.checked_vector([1, 0, 0])
+
+    def send(source, prompts):
+        assert len(prompts) == 1 and pins[-1] == revision and not index.writes.active
+        sends.append(source)
+        return [vector]
+
+    def monitor(current):
+        assert current == revision
+        assert pins[-1] is None
+        return index.due() and index.advance(lambda: True, batch_revision=pins.append)
+
+    monkeypatch.setattr(embeddings, "request_embeddings", lambda _, p, **kw: send("official", p))
+    monkeypatch.setattr(client, "request_embeddings", lambda _, p, **kw: send("knowledge", p))
+    monkeypatch.setattr(embeddings, "time", SimpleNamespace(monotonic_ns=time.monotonic_ns, sleep=sleeps.append))
+    report = Mock()
+    embeddings.run_index(repository.path, service, lambda: bool(sleeps) or len(sends) >= 100,
+                         index.writes, report, lambda: True, monitor=monitor, batch_revision=pins.append)
+    phase, done, total, _ = report.call_args.args
+    assert phase == "ready" and done == total == sends.count("official")
+    assert index.progress["textDone"] == index.progress["textTotal"] == sends.count("knowledge")
+    pairs = min(total, index.progress["textTotal"])
+    assert pairs >= 2 and sends[:2 * pairs] == ["official", "knowledge"] * pairs
+    assert pins == [revision, None] * len(sends) and not index.due()
+    assert sleeps == [0.25]
+
+
+def test_manual_index_skips_a_turn_admitted_for_a_different_official_revision(settings, repository, monkeypatch):
+    previous = repository.head().revision
+    _publish(repository, b"sample", visual=False)
+    worker = _worker(repository, settings, [])
+    monkeypatch.setattr(client, "request_embeddings", lambda *_a, **_kw: pytest.fail("cross-revision dispatch"))
+    assert worker.due() and not worker.advance(lambda: True, expected_revision=previous)
+    assert worker.due() and worker.revision == repository.head().revision
+
+
+def test_knowledge_turn_retries_the_entire_uncommitted_batch(settings, repository, monkeypatch):
+    _publish(repository, b"sample", visual=False)
+    worker = _worker(repository, settings, [], parallelism=lambda: 2)
+    revision = repository.head().revision
+    pins = []
+    vector = retrieval.checked_vector([1, 0, 0])
+    request = Mock(return_value=[vector, vector])
+    worker.log = Mock()
+    monkeypatch.setattr(client, "request_embeddings", request)
+
+    def step():
+        return worker.advance(lambda: True, batch_revision=pins.append)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_embeddings.vector_cache, "put_many", Mock(side_effect=embeddings._Pause))
+        assert not step()
+    assert not any("materials-index-commit" in call.args[0] for call in worker.log.debug.call_args_list)
+    assert not worker.writes.active and worker.progress["textDone"] == 0 and len(worker.pending) == 4
+    assert step() and worker.progress["textDone"] == 2 and len(worker.pending) == 2
+    assert not step() and worker.progress["textDone"] == 4 and not worker.due()
+    assert request.call_args_list[0].args == request.call_args_list[1].args
+    assert request.call_args_list[1].args != request.call_args_list[2].args
+    assert pins == [revision, None] * 3
+
+
+def test_index_receipts_match_durable_text_and_permitted_picture_rows(settings, repository, monkeypatch):
+    png = _png(128)
+    _publish(repository, png)
+    _official(repository, png, archive=False)
+    worker = _worker(repository, settings, [], parallelism=lambda: 3)
+    worker._prepare()
+    keys = {sha256(k.encode()).hexdigest()[:24]: k for k in worker.pending}
+    vector = retrieval.checked_vector([1, 0, 0])
+    monkeypatch.setattr(client, "request_embeddings", lambda _, p, **kw: [vector] * len(p))
+    monkeypatch.setattr(client, "request_image", Mock(return_value=vector))
+    seen, images, texts = set(), [], []
+
+    def trace(message, *args):
+        if not message.startswith("materials-index-commit "):
+            return
+        fields = dict(pair.split("=") for pair in (message % args).split()[1:])
+        members = [keys[k] for k in fields["keys"].split(",")]
+        assert int(fields["count"]) == len(members) and not seen.intersection(members)
+        assert fields["digest"] == sha256("\n".join(members).encode()).hexdigest()
+        assert int(fields["monotonic_ns"]) >= int(fields["batch"])
+        with closing(sqlite3.connect(worker.path)) as db:
+            assert {k for k, in db.execute("SELECT digest FROM vectors")} == seen.union(members)
+        if fields["kind"] == "image":
+            key, = members
+            assert fields["source"] == ("official" if key in worker.official_keys else "knowledge")
+            images.append((fields["batch"], int(fields["request"])))
+        else:
+            assert fields["kind"] == "text" and fields["source"] == "knowledge" and "request" not in fields
+            texts.append(len(members))
+        seen.update(members)
+
+    worker.log = SimpleNamespace(debug=trace)
+    _drain(worker)
+    assert seen == set(keys.values()) and texts == [3, 1]
+    assert len({batch for batch, _ in images}) == 1 and [row for _, row in images] == [0, 1, 2]
 
 
 @pytest.mark.parametrize("width", [120, client.IMAGE_EDGE + 150])
@@ -195,7 +310,7 @@ def test_image_wave_resolves_all_failures_before_retirement(
 
     monkeypatch.setattr(client, "request_image", request)
     with pytest.raises(expected):
-        worker._infer_images([b"b", b"a"] if reverse else [b"a", b"b"])
+        worker._infer_images([b"b", b"a"] if reverse else [b"a", b"b"], time.monotonic_ns())
     assert sorted(finished) == [b"a", b"b"]
 
 
@@ -248,7 +363,7 @@ def test_capacity_expiring_at_final_activity_check_keeps_unissued_keys(settings,
 
     worker = _worker(repository, settings, [], parallelism=select)
     texts = Mock(side_effect=lambda _, prompts, **kwargs: [vector] * len(prompts))
-    images = Mock(side_effect=lambda views: [vector] * len(views))
+    images = Mock(side_effect=lambda views, wave: [vector] * len(views))
     monkeypatch.setattr(client, "request_embeddings", texts)
     monkeypatch.setattr(knowledge_embeddings, "_view", view)
     monkeypatch.setattr(worker, "_infer_images", images)
@@ -286,7 +401,7 @@ def test_sparse_widths_recheck_text_tail_and_decoded_images(settings, repository
         text.append(len(prompts))
         return [vector] * len(prompts)
 
-    def embed_images(images):
+    def embed_images(images, wave):
         waves.append(images)
         return [vector] * len(images)
 
@@ -494,7 +609,7 @@ def test_cached_digests_keep_current_candidate_scope_and_enforce_bounds(settings
     both = source.knowledge
     one = {first: both[first]}
     monkeypatch.setattr(client, "request_embeddings", Mock(return_value=[retrieval.checked_vector([1, 0, 0])]))
-    _worker(repository, settings, []).advance(lambda: True)
+    _drain(_worker(repository, settings, []))
     cache = vectors._EntryKeys(4)
     monkeypatch.setattr(vectors, "_entry_keys", cache)
     inputs = Mock(wraps=vectors._inputs)
@@ -605,7 +720,7 @@ def test_partial_cache_survives_interruption_and_unsupported_image(settings, rep
     worker.advance(lambda: embed.call_count == 0)
     assert embed.call_count == 1 and not denied.called
     worker = _worker(repository, settings, events)
-    worker.advance(lambda: True)
+    _drain(worker)
     assert embed.call_count == 4 and denied.called and events[-1]["reason"]
     source = repository.snapshot()
     assert vectors.score(settings, source.head.revision, "同义问题", source.knowledge)
@@ -625,7 +740,7 @@ def test_revoke_during_query_and_retire_on_timeout(settings, repository, monkeyp
         worker.advance(lambda: True)
     message.side_effect = None
     message.return_value = [retrieval.checked_vector([0, 1, 0])]
-    worker.advance(lambda: True)
+    _drain(worker)
     source = repository.snapshot()
 
     def concurrent(*args, **kwargs):
@@ -711,7 +826,7 @@ def test_timed_out_image_releases_router_before_retry_and_keeps_completed_rows(s
     monkeypatch.setattr(client, "request_image", image)
     monkeypatch.setattr(knowledge_embeddings, "_view", lambda *_: b"png")
     with pytest.raises(knowledge_embeddings.ImageInferenceFailed):
-        worker.advance(lambda: True)
+        _drain(worker)
     assert image.call_count == 1
     restarted = knowledge_embeddings.KnowledgeIndex(repository, settings.embedding, Writes(), lambda: False,
                                                     events.append, image_retry=float("inf"), permits=worker._permits)
@@ -748,7 +863,8 @@ def test_one_background_turn_between_vision_requests_with_unconditional_release(
     engine._scheduler = SimpleNamespace(available=True, settings=lambda: {"idleSeconds": 30})
     engine._report("building", 1, 2, "")
     engine._advance_knowledge(index, gate)
-    index.advance.assert_not_called()
+    index.advance.assert_called_once()
+    index.advance.reset_mock()
     engine._report("ready", 2, 2, "")
     assert engine.vision_allowed(reserve=True)
     engine._advance_knowledge(index, gate)

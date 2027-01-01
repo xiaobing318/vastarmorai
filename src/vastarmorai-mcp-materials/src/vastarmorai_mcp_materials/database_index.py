@@ -164,6 +164,7 @@ class _ReadyIndex:
     model: str
     stamp: vector_store.Stamp
     vectors: retrieval.Vectors
+    token: str = ""
 
 
 class KnowledgeRevisionChanged(RuntimeError):
@@ -208,6 +209,13 @@ class DatabaseIndex(MaterialIndex):
                 return result
         raise KnowledgeRevisionChanged("资料已经变化，请重新查询")
 
+    def vector_token(self) -> str:
+        """A scheduling hint only. Queries still check the live head, file and model."""
+        ready, snapshot = self._ready, self._snapshot
+        if ready and (ready.version, ready.epoch) == (snapshot.version, snapshot.epoch):
+            return ready.token
+        return ""
+
     def _refresh_vectors(self, snapshot: _MaterialSnapshot, head: database.Head) -> None:
         # Loading and verification happen on the lifespan worker. Queries take
         # an immutable reference or use lexical retrieval without waiting.
@@ -232,7 +240,8 @@ class DatabaseIndex(MaterialIndex):
             vectors = vector_store.load(self._cache, target)
             if vectors and stamp == vector_store.stamp(self._cache) and self._still_current(snapshot):
                 self._building = None
-                self._ready = _ReadyIndex(head.active, head.epoch, model, stamp, vectors)
+                self._ready = _ReadyIndex(head.active, head.epoch, model, stamp, vectors,
+                                          vector_store.ready_token(head.revision, model, stamp))
                 return
         except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, RecursionError):
             pass
@@ -248,10 +257,10 @@ class DatabaseIndex(MaterialIndex):
         if (ready is None or not candidates or (ready.version, ready.epoch) != (snapshot.version, snapshot.epoch)
                 or not retrieval.can_expand(scope, lexical)):
             return lexical
-        deadline = scope.semantic_deadline
-        if time.monotonic() >= deadline:
+        attempt = SemanticAttempt(scope._budget)
+        budget = attempt.budget
+        if time.monotonic() >= budget.deadline:
             return lexical
-        attempt = SemanticAttempt(deadline)
         scored, matches = 0, {}
         try:
             settings = current_embedding(self.settings)
@@ -263,6 +272,7 @@ class DatabaseIndex(MaterialIndex):
                 nonlocal scored, matches
                 prompt = retrieval.query_prompt(scope.text, settings)
                 vector = attempt.request(request_embeddings, settings, prompt)
+                deadline = budget.deadline
                 eligible = tuple(paths)
                 scores = retrieval.vector_scores(vector, eligible, ready.vectors, deadline=deadline)
                 images = {}
@@ -275,9 +285,10 @@ class DatabaseIndex(MaterialIndex):
                 return matches
 
             # Already thresholded per modality. A lower image score must survive rank fusion.
-            hits = retrieval.hybrid_hits(candidates, scope, lexical, score, 0, deadline=deadline)
-            if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
-                    and settings == current_embedding(self.settings) and time.monotonic() < deadline):
+            hits = retrieval.hybrid_hits(candidates, scope, lexical, score, 0, deadline=budget)
+            if (time.monotonic() < budget.deadline and self._ready is ready
+                    and ready.stamp == vector_store.stamp(self._cache) and settings == current_embedding(self.settings)
+                    and time.monotonic() < budget.deadline):
                 attempt.accept(scored, matches)
                 return hits
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError):

@@ -147,6 +147,81 @@ def test_descriptor_rejects_invalid_slot_counts(service, parallel):
         replace(service, parallel=parallel)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("worker_pid", None), ("worker_pid", True), pytest.param("worker_pid", os.getpid(), id="same-router"),
+    ("worker_port", 12345), ("worker_port", 65536), ("worker_started", 1), ("worker_started", float("nan")),
+])
+def test_descriptor_requires_a_distinct_resident_worker(service, field, value):
+    identity = dict(worker_pid=os.getpid() + 1, worker_port=12346, worker_started=service.started + 1)
+    with pytest.raises(ValueError, match="驻留"):
+        replace(service, **(identity | {field: value}))
+
+
+@pytest.mark.parametrize("processing,queued,busy", [
+    ("0", "0", False), ("3.0", "0", True), ("0", "1", True),
+    ("-1", "1", None), ("0.1", "2", None), ("9", "0", None), ("1", "", None),
+    ("2\nllamacpp:requests_processing 2", "0", None),
+])
+def test_resident_metrics_require_both_verified_gauges(service, monkeypatch, processing, queued, busy):
+    model = replace(service, worker_port=32345, worker_pid=service.pid + 1,
+                    worker_started=service.started + 1, parallel=8)
+    socket = SimpleNamespace(status=psutil.CONN_LISTEN, laddr=("127.0.0.1", model.worker_port))
+    worker = Mock()
+    worker.net_connections.return_value = [socket]
+    monkeypatch.setattr(psutil, "Process", lambda pid: worker)
+    check = Mock()
+    monkeypatch.setattr(embedding_client, "check_generation", check)
+    read = Mock(return_value=f"llamacpp:requests_processing {processing}\nllamacpp:requests_deferred {queued}")
+    monkeypatch.setattr(embedding_client, "request_metrics", read)
+    if busy is None:
+        with pytest.raises(ValueError):
+            embedding_client.resident_busy(model, time.monotonic() + 1)
+    else:
+        counts = embedding_client.resident_pressure(model, time.monotonic() + 1)
+        assert counts == (int(float(processing)), int(float(queued))) and any(counts) is busy
+        assert check.call_count == 2
+    socket.laddr = ("127.0.0.1", model.port)
+    with pytest.raises(ValueError, match="端口"):
+        embedding_client.resident_busy(model, time.monotonic() + 1)
+    assert read.call_count == 1
+
+
+def test_resident_pressure_rejects_generation_change_after_metrics(service, monkeypatch):
+    model = replace(service, worker_port=32345, worker_pid=service.pid + 1,
+                    worker_started=service.started + 1, parallel=8)
+    socket = SimpleNamespace(status=psutil.CONN_LISTEN, laddr=("127.0.0.1", model.worker_port))
+    worker = Mock()
+    worker.net_connections.return_value = [socket]
+    monkeypatch.setattr(psutil, "Process", lambda pid: worker)
+    monkeypatch.setattr(embedding_client, "check_generation",
+                        Mock(side_effect=[None, embedding_client.GenerationChanged]))
+    read = Mock(return_value="llamacpp:requests_processing 1\nllamacpp:requests_deferred 0")
+    monkeypatch.setattr(embedding_client, "request_metrics", read)
+    with pytest.raises(embedding_client.GenerationChanged):
+        embedding_client.resident_pressure(model, time.monotonic() + 1)
+    assert read.call_count == 1
+
+
+@pytest.mark.parametrize("changed", ["router", "worker", "parent", "zombie"])
+def test_check_resident_generation(service, monkeypatch, changed):
+    model = replace(service, worker_port=32345, worker_pid=service.pid + 1, worker_started=service.started + 1)
+    router, worker = Mock(), Mock()
+    router.create_time.return_value = service.started
+    worker.create_time.return_value = model.worker_started
+    worker.ppid.return_value = model.pid
+    worker.status.return_value = psutil.STATUS_RUNNING
+    monkeypatch.setattr(psutil, "Process", {model.pid: router, model.worker_pid: worker}.__getitem__)
+    embedding_client.check_generation(model)
+    if changed == "parent":
+        worker.ppid.return_value += 1
+    elif changed == "zombie":
+        worker.status.return_value = psutil.STATUS_ZOMBIE
+    else:
+        (worker if changed == "worker" else router).create_time.return_value += 1
+    with pytest.raises(ConnectionError):
+        embedding_client.check_generation(model)
+
+
 def test_model_width_and_response_budget_both_bound_dispatch(service):
     for parallel, ceiling in ((None, 8), (1, 1), (2, 2), (4, 4), (8, 8), (16, 16), (128, 31)):
         current = replace(service, parallel=parallel, dimensions=4096)
@@ -242,7 +317,9 @@ def test_image_response_failure_is_not_a_local_rejection(local_embeddings, model
 def test_observations_use_verified_resident_worker(local_embeddings):
     service, requests = local_embeddings
     events = []
-    with embedding_client.observe_request(events.append):
+    reject = Mock(side_effect=AssertionError("监控不能触发业务回调"))
+    with (embedding_client.observe_request(reject), embedding_client.observe_admission(reject),
+          embedding_client.observe_monitor(events.append)):
         assert embedding_client.request_metrics(service) == "llamacpp:prompt_tokens_total 37\n"
         assert embedding_client.request_slots(service) == [{"id": 0, "is_processing": False}]
     assert events == ["sent", "headers", "sent", "headers", "body"]
@@ -256,7 +333,7 @@ def test_observations_use_verified_resident_worker(local_embeddings):
 def test_denied_slot_poll_exposes_status_without_body(local_embeddings):
     service, _ = local_embeddings
     events = []
-    with embedding_client.observe_request(events.append):
+    with embedding_client.observe_monitor(events.append):
         with pytest.raises(embedding_client.EmbeddingHTTPError, match="HTTP 403") as error:
             embedding_client.request_slots(replace(service, model="denied"))
     assert error.value.status == 403 and events == ["sent", "headers"]

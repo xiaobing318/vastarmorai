@@ -11,17 +11,20 @@ from pathlib import Path
 import sqlite3
 from threading import Event
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from vastarmorai_mcp_materials import database_index, retrieval, semantic_activity, vector_store, wechat
+from vastarmorai_mcp_materials import database_index, embedding_client, records, retrieval, semantic_activity
+from vastarmorai_mcp_materials import vector_store, wechat
 from vastarmorai_mcp_materials.config import EmbeddingSettings, load_server_config
 from vastarmorai_mcp_materials.database_index import DatabaseIndex
 from vastarmorai_mcp_materials.materials import invalidated_product_fields, parse_document
 from vastarmorai_mcp_materials.query import _prepare_query
 from vastarmorai_mcp_materials.server import create_mcp
+from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_service_manager.materials_sync import vector_cache
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
@@ -558,9 +561,11 @@ def ready_cache(store, index):
         vector_cache.put(path, target, generation, key, vector)
     index.refresh_if_changed()
     assert index._ready is None  # All rows are present but the generation is not confirmed.
+    assert not index.vector_token()
     vector_cache.finish(path, target, generation)
     index.refresh_if_changed()
     assert index._ready
+    assert index.vector_token() == vector_store.ready_token(target.revision, target.model, vector_store.stamp(path))
     return vector
 
 
@@ -913,6 +918,50 @@ def test_verified_semantic_result_is_removed_on_revision_change(store, monkeypat
     assert index.search("Products", query)["status"] == "no_results"
 
 
+async def test_revision_retry_shares_probe_and_retains_discarded_attempt(store, monkeypatch, caplog):
+    model = replace(embedding_settings(store), parallel=8, worker_port=1235, worker_pid=124, worker_started=11)
+    config = config_for(store)
+    mcp, index = create_mcp(replace(config, materials=replace(config.materials, embedding=model)))
+    vector = ready_cache(store, index)
+    monkeypatch.setattr(embedding_client, "check_generation", lambda _: None)
+    probes = []
+
+    def probe(*args):
+        probes.append(args)
+        return 0, 1
+
+    def infer(*args, **kwargs):
+        observer = embedding_client._REQUEST_OBSERVER.get()
+        observer("sent")
+        observer("headers")
+        return [vector]
+
+    search = index.search
+
+    def stale_once(*args, **kwargs):
+        result = search(*args, **kwargs)
+        monkeypatch.setattr(index, "search", search)
+        return dict(result, materialsEpoch=result["materialsEpoch"] + 1)
+
+    monkeypatch.setattr(embedding_client, "resident_pressure", probe)
+    monkeypatch.setattr(database_index, "request_embeddings", infer)
+    monkeypatch.setattr(index, "search", stale_once)
+    caplog.set_level(logging.INFO, logger="vastarmorai.mcp")
+    await mcp.call_tool("get_products_info", {"query": "普通主机机壳里面空间不大，要看看这块卡的尺寸"})
+    rows = {e["event"]: e for row in caplog.records if row.name == "vastarmorai.mcp"
+            and (e := json.loads(row.message))["event"].startswith("mcp_semantic")}
+    final, stale = rows["mcp_semantic"], rows["mcp_semantic_discarded"]
+    assert len(probes) == 1 and final["returnedMatches"] == 1 and "returnedMatches" not in stale
+    for key in ("mcpPid", "mcpStarted", "activitySequence", "startedNs"):
+        assert final[key] == stale[key]
+    initial, retry = stale["calls"][0], final["calls"][0]
+    assert initial["probeStatus"] == "busy" and retry["probeStatus"] == "shared" and not retry["probeNs"]
+    assert (retry["processing"], retry["deferred"]) == (0, 1)
+    assert initial["enteredNs"] <= retry["probeStartNs"] <= retry["probeEndNs"] <= initial["sentNs"]
+    for key in ("probeStartNs", "probeEndNs", "probeResult", "budgetStartNs", "originalDeadlineNs", "deadlineNs"):
+        assert initial[key] == retry[key]
+
+
 def test_managed_query_only_scores_eligible_documents(store, monkeypatch):
     raw = store.snapshot().documents[P]
     store.activate(store.stage(1, {
@@ -1067,6 +1116,7 @@ async def test_parallel_follows_live_descriptor_and_only_semantic_queries_count(
                                      and (event := json.loads(row.message))["event"] == "mcp_semantic"]
         assert success["status"] == "scored" and success["scored"] == success["matches"] == success["resultCount"] == 1
         assert success["returnedMatches"] == 1
+        assert success["mcpPid"] > 0 and success["mcpStarted"] > 0
         call, = success["calls"]
         assert call["pid"] == 456 and call["status"] == "ok"
         assert success["startedNs"] <= call["enteredNs"] <= call["endedNs"] <= call["scoredNs"] <= success["endedNs"]
@@ -1137,6 +1187,37 @@ def test_semantic_deadline_shared_across_scopes(store, monkeypatch, filter_time,
     for _ in range(3):
         index._rank_single(snapshot, candidates, replace(scope))
     assert calls == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("busy,elapsed,expected", [
+    (True, .35, "scored"), (False, .35, "timeout"), (True, 2.01, "timeout"),
+])
+def test_busy_website_search_shares_extended_deadline_through_ranking(store, monkeypatch, busy, elapsed, expected):
+    model = replace(embedding_settings(store), parallel=8, worker_port=1235, worker_pid=124, worker_started=11)
+    index = DatabaseIndex(replace(config_for(store).materials, embedding=model))
+    vector = ready_cache(store, index)
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9))
+    monkeypatch.setattr(records, "monotonic", clock.monotonic)
+    for module in (retrieval, database_index, semantic_activity):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(embedding_client, "check_generation", lambda _: None)
+    monkeypatch.setattr(embedding_client, "resident_pressure", lambda *_: (int(busy), 0))
+
+    def send(settings, prompts, *, timeout):
+        nonlocal now
+        assert timeout == (2 if busy else .25)
+        now += elapsed
+        return [vector]
+
+    monkeypatch.setattr(database_index, "request_embeddings", send)
+    activity = BusinessActivity(role="embedding")
+    with semantic_activity.capture(activity) as trace:
+        result = index.search("Products", "普通主机机壳里面空间不大，要看看这块卡的尺寸")
+    report = trace.report(result["results"])
+    assert report["status"] == expected
+    assert report["scored"] == report["returnedMatches"] == int(expected == "scored")
+    assert not activity.snapshot()["embeddingWaiting"] and not activity.snapshot()["embeddingDemand"]
 
 
 @pytest.mark.parametrize(("name", "kind"), [("产品评测", "product_review"), ("产品视频", "product_video")])

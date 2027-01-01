@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, ExitStack
+from collections import Counter, defaultdict
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from datetime import datetime
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryFile
+from threading import Event
 import time
 
 import httpx
@@ -36,6 +38,7 @@ from tests.materials_versions import API, status
 
 
 _BASELINE = "da2b3472ae3adcd8426a2cab301def65635cadb9"
+REFERENCE = "f95b8eeecdc094dad212e05a1f3d4ae800a0d056"
 _PRELOAD_SECONDS = 1
 
 
@@ -56,7 +59,8 @@ def _align_baseline_preset(checkout, project):
 
 def _preset_evidence(config, model):
     """Record the effective files after validating their full contents against the checkout."""
-    result = {}
+    raw_config = json.loads(config.read_bytes())
+    result = {"maxConcurrentModelRequests": raw_config["gateway"].get("maxConcurrentModelRequests")}
     for role, name in (("main", model), ("embedding", model_presets.EMBEDDING)):
         reference = model_presets.packaged(config, name)
         actual = config.parent / "configure" / reference.name
@@ -69,25 +73,36 @@ def _preset_evidence(config, model):
     return result
 
 
-def _baseline_cli(root):
-    """Only this fresh Git archive may opt into the pre-instrumentation observations."""
+def _preset_files(root):
+    folder = installed.runtime_paths.checked_path(root / "configure")
+    return {p.name: sha256(installed.runtime_paths.checked_path(p).read_bytes()).digest()
+            for p in folder.iterdir() if p.name != "README.md"}
+
+
+def _baseline_cli(root, *, reference=False):
+    """Extract a pinned control. Match every preset file, excluding the human-readable guide."""
     from vastarmorai_service_manager import ui_assets
 
     project = installed.smoke.PROJECT
+    revision = REFERENCE if reference else _BASELINE
     checkout = root / "baseline"
     checkout.mkdir(mode=0o700)
     with TemporaryFile(dir=root) as stream:
-        subprocess.run(["git", "--no-replace-objects", "archive", "--format=tar", _BASELINE],
+        subprocess.run(["git", "--no-replace-objects", "archive", "--format=tar", revision],
                        cwd=project, stdout=stream, check=True)
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode="r:") as archive:
-            if archive.pax_headers.get("comment") != _BASELINE:
+            if archive.pax_headers.get("comment") != revision:
                 raise ValueError("基线源码提交不匹配")
             archive.extractall(checkout, filter="data")
     materials = Path("src/vastarmorai-materials")
     if ui_assets.directory_digest(checkout / materials) != ui_assets.directory_digest(project / materials):
         raise ValueError("两版官网原始样本不一致")
-    _align_baseline_preset(checkout, project)
+    if reference:
+        if _preset_files(checkout) != _preset_files(project):
+            raise ValueError("当前工作区预设与 f95b8ee 不同")
+    else:
+        _align_baseline_preset(checkout, project)
     # No browser workload runs in baseline mode. Reuse only the verified static UI pair.
     with ui_assets.ui_read_lock(project):
         tools = checkout / ".build-tools"
@@ -217,14 +232,37 @@ def chat_trials(gateway, model, logs, run, width, *, rounds=3, items=48, tokens=
 
 
 _INDEX = re.compile(
-    r"materials-index (dispatch|complete|interrupted) monotonic_ns=(\d+) pid=(\d+) batch=(\d+) kind=text count=(\d+)"
+    r"materials-index (dispatch|sent|deferred|complete|interrupted) monotonic_ns=(\d+) pid=(\d+) batch=(\d+) kind=text count=(\d+)"
 )
 
 
-def index_trials(logs: Path, run: str, total: int) -> list[dict]:
+def _embedding_generation(settings):
+    return dict(routerPid=settings.pid, routerStarted=settings.started, parallel=settings.parallel,
+                workerPort=settings.worker_port, workerPid=settings.worker_pid, workerStarted=settings.worker_started)
+
+
+def _same_embedding_worker(rows, generation):
+    """The router writes the child PID prefix, the worker writes its port and elapsed microseconds."""
+    if not generation or not all(generation.values()):
+        return False
+    started = int(generation["workerStarted"] * 1e9)
+    return (generation["routerStarted"] <= generation["workerStarted"]
+            and generation["routerPid"] != generation["workerPid"]
+            and len({r["task"] for r in rows}) == len(rows)
+            and all(r["pid"] == generation["routerPid"] and r["port"] == generation["workerPort"]
+                    and 0 <= r["slot"] < generation["parallel"] and r["task"] >= 0
+                    and 0 <= r["start"] < r["end"] and r["startNs"] <= r["endNs"]
+                    and started + r["start"] * 1000 <= r["startNs"] + 2_000_000
+                    and started + r["end"] * 1000 <= r["endNs"] + 2_000_000 for r in rows))
+
+
+def index_trials(logs: Path, run: str, total: int, *, settings, legacy=False) -> list[dict]:
     """Match each complete manifest to independent raw tasks, excluding model warmup."""
     if total < 48 or not re.fullmatch(r"[a-f0-9]{32}", run):
         raise ValueError("每轮索引需至少 48 个独立输入")
+    generation = _embedding_generation(settings)
+    if legacy != (settings.parallel is None) or not legacy and not _same_embedding_worker([], generation):
+        raise ValueError("缺少当前索引的驻留模型代次")
     events = []
     for file in (logs / run).glob("supervisor.log*"):
         with file.open(encoding="utf-8", errors="replace") as stream:
@@ -238,34 +276,57 @@ def index_trials(logs: Path, run: str, total: int) -> list[dict]:
     native = native_intervals(logs, run, "embedding")
     reports = []
     begin = active = None
-    done = 0
-    sizes = []
+    done = deferred = 0
+    sent = None
+    receipts = []
     for row in sorted(events):
         at, event, pid, batch, count, wall = row
+        if pid != settings.pid or wall + 1_000_000 < int((settings.worker_started or settings.started) * 1e9):
+            raise ValueError("索引批次的嵌入模型进程代次不符")
         if event == "dispatch":
             if active or at != batch or not count:
                 raise ValueError("索引批次缺失终态或序号错误")
             begin = begin or row
             active = row
             continue
-        if event != "complete" or active is None or active[2:5] != row[2:5] or begin[2] != pid:
+        if active is None or active[2:5] != row[2:5] or at <= active[0]:
             raise ValueError("索引请求中断或进程已更换")
+        if event == "sent" and sent is None:
+            sent = at
+            continue
         active = None
-        sizes.append(count)
+        if event == "deferred" and sent is None:
+            # An admission was withdrawn before the socket write. Retain
+            # the delay and count it separately from native completions.
+            deferred += 1
+            continue
+        if event != "complete" or sent is None or at <= sent:
+            raise ValueError("索引批次缺少唯一实发回执或终态错误")
+        receipts.append(dict(dispatchNs=batch, sentNs=sent, completeNs=at, count=count))
+        sent = None
         done += count
         if done >= total:
-            rows = [r for r in native if r["pid"] == pid and begin[-1] <= r["startNs"] <= wall
+            rows = [r for r in native if begin[-1] <= r["startNs"] <= wall
                     and r["endNs"] <= wall + 100_000_000]
             if len(rows) != done or done != total:
                 raise ValueError("同一索引窗口的原生任务与已完成的输入数不相符")
+            if legacy:
+                # da2b3472 has no resident worker in its descriptor. Its timings are comparison-only.
+                if len({r["port"] for r in rows}) != 1 or any(r["pid"] != pid for r in rows):
+                    raise ValueError("旧版索引原生任务来自多个进程或端口")
+            elif not _same_embedding_worker(rows, generation):
+                raise ValueError("索引原生任务的进程代次、端口或槽位不符")
             seconds = (at - begin[0]) / 10**9
             proof = peak(rows)
-            reports.append(dict(round=len(reports) + 1, items=total, seconds=seconds, batchMax=max(sizes),
+            reports.append(dict(round=len(reports) + 1, items=total, seconds=seconds, deferred=deferred,
+                                generation=generation, receipts=receipts, batchMax=max(r["count"] for r in receipts),
                                 itemsPerSecond=total / seconds, peak=len(proof), witnesses=proof,
                                 firstNs=begin[0], lastNs=at))
             begin = None
-            sizes = []
-            done = 0
+            receipts = []
+            done = deferred = 0
+    if active or begin:
+        raise ValueError("索引批次缺少完整终态")
     return reports
 
 
@@ -311,11 +372,11 @@ def _tickets(batch, count):
             for i in range(count)}
 
 
-def upload(client, gateway, db, batch=1, count=48, *, images=False, tickets=False):
+def upload(client, gateway, db, batch=1, count=48, *, images=False, tickets=False, prepared=None):
     knowledge_live._isolated(client, gateway, db)
     revision = knowledge_live._status(client)["revision"]
     dataset = f"隔离样本{batch:03d}"
-    files = _tickets(batch, count) if tickets else _files(batch, count, images=images)
+    files = prepared or (_tickets(batch, count) if tickets else _files(batch, count, images=images))
     knowledge_live._upload(client, dataset, revision, files)
     return {(dataset, name): sha256(data).hexdigest() for name, data in files.items()}
 
@@ -365,7 +426,7 @@ def _official_ready(db, expected=None):
     return head, docs
 
 
-def _manual_ready(rows, expected, *, tickets=False):
+def _manual_ready(rows, expected, *, tickets=False, assess=False):
     entries = rows["entries"]
     if len(entries) != len(expected) or len({e["id"] for e in entries}) != len(entries):
         return False
@@ -386,7 +447,7 @@ def _manual_ready(rows, expected, *, tickets=False):
     if (batches["import"] != batches["enrich"] or not all(batches["import"].values())
             or len(set(batches["import"].values())) != len(demand)):
         return False
-    if tickets:
+    if tickets or assess:
         # Check unresolved counts against individual publication decisions below.
         return True
     # No remaining job can resolve an unverified candidate in these isolated batches.
@@ -504,7 +565,152 @@ def _input_digest(expected):
     return sha256(json.dumps(sorted(expected.items()), ensure_ascii=False).encode()).hexdigest()
 
 
-def _vectors(client, db, head, settings, *, official, images, eligible=None):
+def _official_digest(db):
+    """Pin the submitted raw pages and linked asset digests independently of database UUIDs."""
+    from vastarmorai_mcp_materials import database
+
+    with database.reader(db) as conn:
+        version = database.read_head(conn).active
+        records = dict(conn.execute("SELECT path,raw FROM documents WHERE version=?", (version,)))
+        for path, position, url, digest in conn.execute(
+                "SELECT path,position,url,digest FROM links JOIN assets USING(version,url) WHERE version=?", (version,)):
+            records[path, position, url] = digest
+    return _input_digest({json.dumps(k): v for k, v in records.items()})
+
+
+def _fingerprint(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def _membership(item, text_keys, images):
+    """Keep ordered content and decisions. Omit per-run row IDs, stamps and pixel tokens."""
+    fields = ("location", "visual", "name", "url", "sha256", "pixelDigest", "safety", "frameBlocked",
+              "facts", "literals", "records", "observations", "approved", "automatic", "pending")
+    parts = [{key: fragment[key] for key in fields if key in fragment} for fragment in item.get("fragments", ())]
+    return _fingerprint([item.get("digest"), item.get("state"), parts, sorted(text_keys), sorted(images)])
+
+
+def _decisions(db, head, official):
+    """Hash approved, denied and unresolved claims before the serving projection omits them."""
+    from vastarmorai_mcp_materials import database
+
+    fields = ("kind", "index", "digest", "decision", "manual", "stage")
+    decisions = {}
+    with database.reader(db) as conn:
+        if database.read_head(conn) != head:
+            raise ValueError("原件判定不属于最终修订")
+        rows = conn.execute("SELECT path,source FROM documents WHERE version=? AND (section='Knowledge')=?",
+                            (head.active, not official))
+        for path, payload in rows:
+            original = json.loads(payload)["understanding" if official else "knowledge"]
+            name = path if official else original["name"]
+            fragments = []
+            for part in original["fragments"]:
+                proofs = [{k: row[k] for k in fields if k in row} for row in part.get("proofs", ())]
+                fragments.append((part["location"], part.get("safety"), proofs, part.get("unreviewedText", ())))
+            if name in decisions:
+                raise ValueError("固定原件出现重复审核记录")
+            decisions[name] = _fingerprint(fragments)
+    return decisions
+
+
+def _expected_reading(name, facts):
+    match = re.fullmatch(r"sample-(\d{3})-(\d{3})\.(txt|png)", name)
+    if not match:
+        raise ValueError("不属于固定工作量的原件")
+    batch, index = int(match[1]), int(match[2])
+    if not 1 <= batch <= 48 or not 0 <= index < 48 or batch > 1 and (index or match[3] == "png"):
+        raise ValueError("原件编号不符合固定工作量")
+    number = batch + index
+    rpm = {m for line in facts for m in re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*RPM(?![a-z])", line, re.I)}
+    ids = {int(m) for line in facts for m in re.findall(r"(?:GPU\s*Test|工况)\s*(\d+)", line, re.I)}
+    if ((facts and match[3] == "txt" and not rpm) or rpm - {str(1190 + 10 * number)} or ids - {number}):
+        raise ValueError("原件与获准的测试工况或转速不符")
+    return [int(v) for v in rpm]
+
+
+def _scope(rows, source, plan, permits, target, *, official=None):
+    """Compare each original's projected facts and pixel grants, including zero-vector owners."""
+    from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
+
+    for owner, i in plan.images.values():
+        if owner in source.documents:
+            item = official[owner]
+            if (frame_key(item["fragments"][i]) in unavailable_frames(item)
+                    or not permits.key(source.head.revision, owner, item, i)):
+                raise ValueError("官网图像缺少当前修订许可")
+    if rows is None:
+        scope = {}
+        for path, item in source.official.items():
+            keys = target.documents.get(path, ())
+            images = sorted(i for owner, i in plan.images.values() if owner == path)
+            scope[path] = dict(text=len(keys), images=images, membership=_membership(item, keys, images),
+                               safety=[p.get("safety", "unknown") for p in item["fragments"]])
+        return scope
+    entries = {e["id"]: e for e in rows["entries"]}
+    if not source.knowledge.keys() <= entries.keys():
+        raise ValueError("发布的录入资料超出本轮范围")
+    channels = defaultdict(lambda: {"text": [], "images": [], "keys": []})
+    for key, owners in plan.owners.items():
+        for owner, position in owners:
+            if owner in source.documents:
+                continue
+            entry = entries[owner]
+            item = source.knowledge[owner]
+            fragment = item["fragments"][position]
+            if (entry["restricted"] or fragment.get("safety") != "allowed"
+                    or any(entry[k] != item[k] for k in ("name", "digest", "dataset"))):
+                raise ValueError("未授权或映射不一致的原件进入向量索引")
+            if key in plan.images:
+                if (plan.images[key] != (owner, position) or frame_key(fragment) in unavailable_frames(item)
+                        or not permits.key(source.head.revision, owner, item, position)):
+                    raise ValueError("图像索引中的画面缺少当前修订许可")
+                channels[owner]["images"].append(position)
+            else:
+                if not (fragment.get("facts") or fragment.get("records") or fragment.get("observations")):
+                    raise ValueError("没有发布证据的原件进入文字向量索引")
+                channels[owner]["text"].append(position)
+                channels[owner]["keys"].append((position, key))
+    scope = {}
+    for owner, entry in entries.items():
+        item = source.knowledge.get(owner, {})
+        name = entry["name"]
+        if name in scope:
+            raise ValueError("固定工作量中的原件文件名重复")
+        if not item and not entry["restricted"] and entry["state"] != "skipped":
+            raise ValueError("录入资料缺少对应的发布副本")
+        if item and any(entry[k] != item[k] for k in ("name", "dataset", "digest")):
+            raise ValueError("发布的资料与原件身份不一致")
+        positions = channels[owner]
+        if any(fragment.get("facts") and i not in positions["text"]
+               for i, fragment in enumerate(item.get("fragments", ()))):
+            raise ValueError("已公开的原件事实缺少对应文字向量")
+        for i, fragment in enumerate(item.get("fragments", ())):
+            if (fragment.get("visual") and (fragment.get("facts") or fragment.get("records"))
+                    and frame_key(fragment) not in unavailable_frames(item)
+                    and permits.key(source.head.revision, owner, item, i) and i not in positions["images"]):
+                raise ValueError("已具备图像许可的原件缺少对应图片向量")
+        facts = [text for i in positions["text"] for text in item["fragments"][i].get("facts", ())]
+        scope[name] = dict(**{k: entry[k] for k in ("state", "restricted", "pending", "unverifiedCount",
+                                                    "unreviewedTextCount")},
+                           safety=[p.get("safety", "unknown") for p in item.get("fragments", ())],
+                           text=sorted(positions["text"]), images=sorted(positions["images"]),
+                           membership=_membership(item, positions["keys"], positions["images"]),
+                           rpm=_expected_reading(name, facts))
+    return scope
+
+
+def _scan_query(scope):
+    """Use the first predeclared sample with its exact expected measurement and both grants."""
+    for i in range(48):
+        row = scope[f"sample-001-{i:03d}.png"]
+        expected = 1200 + 10 * i
+        if row["images"] and row["text"] and expected in row["rpm"]:
+            return _reading(i, True), str(expected)
+    raise ValueError("扫描图中没有同时可查原图与已核实转速的样本")
+
+
+def _vectors(client, db, head, settings, *, official, images, eligible=None, receipts=None):
     from vastarmorai_mcp_materials import database, database_index, knowledge_vectors, vector_store
 
     info = status(client)
@@ -517,11 +723,12 @@ def _vectors(client, db, head, settings, *, official, images, eligible=None):
         return None
     counts = {k: index.get(k + "Total", 0) for k in ("text", "image", "officialImage")}
     if (any(index.get(k + "Done", 0) != v for k, v in counts.items())
-            or not official and not counts["text"] or images and counts["image"] < 48):
+            or not official and receipts is None and not counts["text"]):
         return None
     # snapshot revalidates the original links, serving projection and publication receipts.
     source = database.snapshot(db)
-    if source.head != head or (eligible is None and len(source.official if official else source.knowledge) != 48):
+    if source.head != head or (eligible is None and receipts is None and
+                               len(source.official if official else source.knowledge) != 48):
         return None
     snapshot = database_index.build_snapshot(source)
     target = vector_store.manifest(head.revision, snapshot.documents, settings)
@@ -537,7 +744,7 @@ def _vectors(client, db, head, settings, *, official, images, eligible=None):
             or counts["text"] != len(plan.target.prompts) - len(plan.images)):
         return None
     owners = source.knowledge if eligible is None else dict.fromkeys(eligible)
-    if not _covers_entries(plan, owners, snapshot.official):
+    if receipts is None and not _covers_entries(plan, owners, snapshot.official):
         if eligible is not None:
             raise ValueError("单号向量归属不等于实际允许公开的原件集合")
         return None
@@ -545,12 +752,99 @@ def _vectors(client, db, head, settings, *, official, images, eligible=None):
         return None
     if stamp != vector_store.stamp(cache):
         return None
-    return dict(officialText=total, **counts), plan.target.digest, target.digest, stamp
+    result = dict(officialText=total, **counts), plan.target.digest, target.digest, stamp
+    scope = None
+    if receipts is not None or official:
+        from tests import pixel_permissions
+
+        grants = pixel_permissions.current(db, head.revision)
+        scope = _scope(receipts, source, plan, grants, target, official=snapshot.official)
+        decisions = _decisions(db, head, official)
+        if decisions.keys() != scope.keys():
+            raise ValueError("逐件审核证据与实际发布清单不同")
+        for name, digest in decisions.items():
+            scope[name]["decisions"] = digest
+    groups = {("official", "text"): set(target.prompts),
+              ("knowledge", "text"): plan.target.prompts.keys() - plan.images.keys(),
+              ("official", "image"): {k for k, (owner, _) in plan.images.items() if owner in snapshot.official},
+              ("knowledge", "image"): {k for k, (owner, _) in plan.images.items() if owner in source.knowledge}}
+    return *result, scope, groups
 
 
 _VISION = re.compile(r"materials-vision complete monotonic_ns=(\d+) purpose=(\w+) wave=\d+ request=(\d+) ")
+_SELECTION = re.compile(r"materials-vision selection monotonic_ns=(\d+) purpose=(\w+) candidates=(\d+) "
+                        r"compatible=(\d+) preparedWidth=(\d+) selected=(\d+) waitMs=([0-9.]+) reason=(\w+)")
 _IMAGE = re.compile(r"materials-embedding complete monotonic_ns=(\d+) pid=(\d+) wave=(\d+) request=\d+ count=\d+")
 _LEGACY_TEXT = re.compile(r"materials-index (dispatch|complete|interrupted) monotonic_ns=(\d+) kind=text count=(\d+)")
+_COMMIT = re.compile(r"materials-index-commit monotonic_ns=(\d+) pid=(\d+) batch=(\d+) kind=(text|image) "
+                     r"count=(\d+) source=(official|knowledge) revision=([a-f0-9]{24}) digest=([a-f0-9]{64}) "
+                     r"keys=([a-f0-9,]+)(?: request=(\d+))?")
+_PICTURE = re.compile(r"materials-embedding (sent|complete) monotonic_ns=(\d+) pid=(\d+) wave=(\d+) "
+                      r"request=(\d+) count=(\d+)")
+
+
+def _commits(logs, run, pid, start, end, head, groups):
+    """Verify the fresh candidate's durable receipts, including reusable seed vectors."""
+    keys = {group: {sha256(k.encode("ascii")).hexdigest()[:24]: k for k in values}
+            for group, values in groups.items()}
+    current = sha256(head.revision.encode()).hexdigest()[:24]
+    sends, completions, rows = defaultdict(list), {}, []
+    for path in (logs / run).glob("supervisor.log*"):
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if f"runId={run} " not in line:
+                    continue
+                if m := _COMMIT.search(line):
+                    if int(m[2]) == pid and int(m[1]) <= end:
+                        rows.append(m.groups())
+                elif (m := _INDEX.search(line)) and int(m[3]) == pid:
+                    source = "knowledge" if " source=knowledge" in line else "official"
+                    if m[1] == "complete":
+                        completions[int(m[4]), None] = int(m[2]), int(m[5]), source
+                    elif m[1] == "sent":
+                        sends[int(m[4]), None].append((int(m[2]), int(m[5]), source))
+                elif (m := _PICTURE.search(line)) and int(m[3]) == pid and int(m[5]) < int(m[6]):
+                    key = int(m[4]), int(m[5])
+                    if m[1] == "complete":
+                        completions[key] = int(m[2]), 1, None
+                    elif " transport=array" in line:
+                        sends[key].append((int(m[2]), int(m[6]), None))
+    seen, covered, receipts = set(), defaultdict(set), []
+    counts = defaultdict(int)
+    arrays = defaultdict(list)
+    for at, _, batch, kind, weight, source, revision, digest, fingerprints, request in sorted(rows, key=lambda x: int(x[0])):
+        at, batch, weight = int(at), int(batch), int(weight)
+        lane = int(request) if request is not None else None
+        done, completed, channel = completions.get((batch, lane), (0, 0, None))
+        group = source, kind
+        markers = fingerprints.split(",")
+        if (not batch < done <= at or completed != weight or channel and source != channel
+                or (lane is None) != (kind == "text") or (batch, lane) in seen
+                or len(markers) != weight or len(set(markers)) != weight or any(len(k) != 24 for k in markers)):
+            raise ValueError("向量提交与实际完成的批次、来源、条数或修订不符")
+        seen.add((batch, lane))
+        full = [keys[group][k] for k in markers if k in keys[group]]
+        if len(full) == weight:
+            if sha256("\n".join(full).encode("ascii")).hexdigest() != digest:
+                raise ValueError("向量提交键顺序或摘要不符")
+        elif revision == current:
+            raise ValueError("向量提交超出最终修订许可范围")
+        covered[group].update(full)
+        if at >= start:
+            counts[f"{source}.{kind}"] += weight
+        sent = sends.get((batch, lane), ())
+        if len(sent) == 1:
+            stamp, width, origin = sent[0]
+            if start <= batch < stamp < done and width == 6 and origin == channel and (lane is not None or weight == 6):
+                arrays[batch, stamp, kind].extend([source] * weight)
+        receipts.append(dict(committedNs=at, completedNs=done, batch=batch, request=lane, count=weight,
+                             kind=kind, source=source, revision=revision, digest=digest, keys=markers))
+    if any(covered[group] != values for group, values in groups.items()):
+        raise ValueError("缺少覆盖最终许可清单的向量提交凭据")
+    # Each row of an image array shares one wire timestamp. Separate HTTP requests do not count.
+    six = next((dict(batch=batch, sentNs=stamp, kind=kind, sources=sorted(set(sources)))
+                for (batch, stamp, kind), sources in arrays.items() if len(sources) == 6), None)
+    return dict(committed=dict(counts), receipts=receipts, sixInputBatch=six)
 
 
 def _clock_offset():
@@ -560,6 +854,23 @@ def _clock_offset():
 def _check_clock(offset):
     if abs(_clock_offset() - offset) >= 1_000_000:
         raise ValueError("系统时钟与单调时钟的偏移变化达到 1 毫秒，无法关联原生日志，请重测")
+
+
+def _timeline(logs, run, start, end):
+    """Export only admission metadata and per-lane milestones, without prompts or model output."""
+    from tests import materials_latency
+
+    events = []
+    for path in (logs / run).glob("supervisor.log*"):
+        for match in _SELECTION.finditer(path.read_text(encoding="utf-8", errors="replace")):
+            if start <= int(match[1]) <= end:
+                events.append(dict(stamp=int(match[1]), kind="selection", purpose=match[2],
+                                   candidates=int(match[3]), compatible=int(match[4]), preparedWidth=int(match[5]),
+                                   selected=int(match[6]), waitMs=float(match[7]), reason=match[8]))
+    for read in (materials_latency._vision_events, materials_latency._vision_handoffs):
+        events.extend(event._asdict() for event in read(logs, run)
+                      if start <= event.stamp <= end and event.kind != "selection")
+    return sorted(events, key=lambda row: row["stamp"])
 
 
 def _legacy_text(events, native, pid, offset):
@@ -609,6 +920,9 @@ def _stages(logs, run, pid, start, end, *, baseline_offset=None):
                     continue
                 if start <= first < last <= end:
                     phases[key].append((first, last, count))
+                    if key == "text":
+                        source = "knowledgeText" if " source=knowledge" in line else "officialText"
+                        phases[source].append((first, last, count))
     if legacy:
         native = native_intervals(logs, run, "embedding")
         phases["text"].extend(_legacy_text(legacy, native, pid, baseline_offset))
@@ -625,8 +939,8 @@ def _stages(logs, run, pid, start, end, *, baseline_offset=None):
     return result
 
 
-def _stable_vectors(client, db, head, settings, *, official, images, eligible=None):
-    verified = _vectors(client, db, head, settings, official=official, images=images, eligible=eligible)
+def _stable_vectors(client, db, head, settings, *, official, images, eligible=None, **options):
+    verified = _vectors(client, db, head, settings, official=official, images=images, eligible=eligible, **options)
     if verified is None or not official:
         return verified
     # The website reader preloads independently every 500 ms. Check the same
@@ -638,7 +952,242 @@ def _stable_vectors(client, db, head, settings, *, official, images, eligible=No
     return verified
 
 
-def _documents(args, client, gateway, db, logs, run):
+def _main_worker(runtime, model):
+    from vastarmorai_service_manager.analytics_sampler import loaded_workers
+
+    port = int(runtime["endpoints"]["llama"].rsplit(":", 1)[-1])
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
+        listing = client.get("/models").raise_for_status().json()
+    return loaded_workers(runtime["processes"]["llama"], port, listing)[model]
+
+
+_THREADPOOL = re.compile(
+    r"^(\S+) INFO runId=([a-f0-9]{32}) role=(llama|embedding) pid=\d+ "
+    r"\[child_pid=(\d+) role=\3 (?:stdout|stderr)\] \[(\d+)\] "
+    r"(\d+)\.(\d\d)\.(\d{3})\.(\d{3}) I cmn\s+init: llama threadpool init, n_threads = (\d+)\s*$"
+)
+
+
+def _worker_cpus(worker):
+    import psutil
+
+    _, pid, started = worker
+    process = psutil.Process(pid)
+    cpus = sorted(os.sched_getaffinity(pid))
+    if not cpus or process.create_time() != started or not process.is_running():
+        raise ValueError("读取可用 CPU 时驻留进程已更换")
+    return cpus
+
+
+def _worker_cpu_profile(logs, run, role, router, worker):
+    """Match native pool initialization to the verified worker, independently of the OS allowance."""
+    port, _, started = worker
+    pools = []
+    for path in (logs / run).glob(role + ".log*"):
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if "threadpool init" not in line or not (m := _THREADPOOL.match(line)):
+                    continue
+                if (m[2], m[3], int(m[4]), int(m[5])) != (run, role, router, port):
+                    continue
+                minute, sec, ms, us, threads = map(int, m.groups()[5:])
+                elapsed = ((minute * 60 + sec) * 1000 + ms) * 1000 + us
+                if started + elapsed / 1e6 <= datetime.fromisoformat(m[1]).timestamp() + .002:
+                    pools.append(threads)
+    if len(pools) != 1 or pools[0] <= 0:
+        raise ValueError(f"{role} 缺少同代唯一线程池初始化记录")
+    return dict(threadpoolThreads=pools[0], allowedCpus=_worker_cpus(worker))
+
+
+def _cpu_evidence(logs, runtime, model, settings, presets, *, required):
+    import psutil
+
+    workers = {}
+    for name, role in (("main", "llama"), ("embedding", "embedding")):
+        try:
+            if role == "llama":
+                router = runtime["processes"]["llama"]["pid"]
+                worker = _main_worker(runtime, model)
+            else:
+                router = settings.pid
+                worker = settings.worker_port, settings.worker_pid, settings.worker_started
+            profile = _worker_cpu_profile(logs, runtime["runId"], role, router, worker)
+        except (OSError, KeyError, ValueError, RuntimeError, psutil.Error, httpx.HTTPError):
+            if required:
+                raise
+            continue
+        presets[name].update(profile)
+        workers[name] = worker
+    return workers
+
+
+def _partition_cores(presets, root=Path("/sys/devices/system/cpu")):
+    """Reconstruct each whole physical core independently of the launcher's CPU placement."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise ValueError("CPU 分区验证需要 Linux x86_64")
+    affinity = os.sched_getaffinity(0)
+    count = len(affinity)
+    if (count < 3 or affinity != set(range(count))
+            or any((root / field).read_text().strip() != f"0-{count - 1}" for field in ("online", "present"))):
+        raise ValueError("CPU 分区验证需要全部逻辑 CPU 在线、编号从 0 连续且亲和性完整")
+    cores = Counter()
+    for cpu in range(count):
+        raw = (root / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+        if not (m := re.fullmatch(r"(0|[1-9][0-9]*)(?:([,-])(0|[1-9][0-9]*))?", raw)):
+            raise ValueError("无法核实 SMT 兄弟线程")
+        core = (int(m[1]),) if m[3] is None else (int(m[1]), int(m[3]))
+        if (cpu not in core or len(core) == 2 and core[0] >= core[1]
+                or m[2] == "-" and core[1] != core[0] + 1):
+            raise ValueError("SMT 兄弟线程记录不一致")
+        cores[core] += 1
+    if any(votes != len(core) for core, votes in cores.items()):
+        raise ValueError("SMT 兄弟线程未相互确认")
+    n = len(cores)
+    if n < 3:
+        raise ValueError("CPU 分区验证至少需要 3 个物理核")
+    ordered = sorted(cores)
+    main = n // 2
+    end = main + max(1, n * 3 // 10)
+    groups = dict(main=ordered[:main], embedding=ordered[main:end], reserve=ordered[end:])
+    for role in ("main", "embedding"):
+        expected = sorted(cpu for core in groups[role] for cpu in core)
+        if (presets[role]["threadpoolThreads"] != len(groups[role])
+                or presets[role]["allowedCpus"] != expected):
+            raise ValueError(f"{role} 线程池或 CPU 掩码与完整物理核分区不符")
+    return groups
+
+
+def _thread_masks(pid, started, cpus):
+    import psutil
+
+    process = psutil.Process(pid)
+    if process.create_time() != started:
+        raise ValueError("CPU 抽查进程代次已变化")
+    task = f"/proc/{pid}/task"
+    masks = Counter()
+    departed = 0
+    tids = set(map(int, os.listdir(task)))
+    if pid not in tids:
+        raise ValueError("CPU 抽查缺少进程主线程")
+    for tid in tids:
+        try:
+            allowed = os.sched_getaffinity(tid)
+        except ProcessLookupError:
+            if tid == pid or os.path.exists(f"{task}/{tid}"):
+                raise
+            departed += 1
+            continue
+        if not allowed or not allowed <= cpus or tid == pid and allowed != cpus:
+            raise ValueError(f"进程 {pid} 的线程 {tid} CPU 掩码不符合分区")
+        masks[tuple(sorted(allowed))] += 1
+    if not masks or not process.is_running():
+        raise ValueError("未完成同代进程 CPU 掩码抽查")
+    return dict(pid=pid, started=started, checkedTids=sum(masks.values()), departed=departed,
+                masks=[dict(allowedCpus=list(mask), tids=count) for mask, count in sorted(masks.items())])
+
+
+def _pressure_samples(trial, samples):
+    if "semantic" in trial:
+        report = trial["semantic"]
+        windows = [(report["firstNs"], report["lastNs"])]
+    else:
+        report = trial.get("overflow") or trial["mixed"]
+        windows = [(r["mainForwardNs"], r["endNs"]) for r in report["foregroundRequests"]]
+    return [i for i, sample in enumerate(samples) if sample["phase"] == "during"
+            and any(start <= sample["startNs"] < sample["endNs"] <= end for start, end in windows)]
+
+
+@contextmanager
+def _verify_partition(args, trial, runtime, settings, db, gateway):
+    """Observe four processes at low frequency. Short semantic bursts also wake the sampler directly."""
+    from tests import vision_index_probe as probe
+
+    run, presets, workers = trial["run"], trial["presets"], trial["cpuWorkers"]
+    main = runtime["processes"]["llama"]
+    routers = dict(main=(main["pid"], main["createTime"]), embedding=(settings.pid, settings.started))
+    samples = []
+    evidence = dict(verified=False, samples=samples)
+    wake, stop = Event(), Event()
+
+    def sample(phase):
+        start = time.monotonic_ns()
+        processes = {}
+        for role, router in routers.items():
+            cpus = set(presets[role]["allowedCpus"])
+            processes[role + "Router"] = _thread_masks(*router, cpus)
+            processes[role + "Worker"] = _thread_masks(*workers[role][1:], cpus)
+        samples.append(dict(phase=phase, startNs=start, endNs=time.monotonic_ns(), processes=processes))
+
+    def collect():
+        while not stop.is_set():
+            wake.wait(.5)
+            wake.clear()
+            if not stop.is_set():
+                sample("during")
+
+    try:
+        evidence["cores"] = _partition_cores(presets)
+        if len({pid for pid, _ in routers.values()} | {worker[1] for worker in workers.values()}) != 4:
+            raise ValueError("双模型路由器与驻留进程归属重复")
+        sample("before")
+        with ThreadPoolExecutor(1, thread_name_prefix="partition") as pool:
+            try:
+                sampler = pool.submit(collect)
+                yield wake
+            finally:
+                stop.set()
+                wake.set()
+            sampler.result()
+        sample("after")
+        if (_partition_cores(presets) != evidence["cores"] or _main_worker(runtime, args.model) != workers["main"]
+                or probe._instance(db, gateway) != (run, settings)):
+            raise ValueError("压力测量期间模型或 CPU 拓扑变化")
+        evidence["pressureSamples"] = _pressure_samples(trial, samples)
+        if not evidence["pressureSamples"]:
+            raise ValueError("实际前台请求窗口内缺少完整 CPU 分区抽查")
+        evidence["verified"] = True
+    finally:
+        evidence["processChecks"] = sum(len(row["processes"]) for row in samples)
+        evidence["tidChecks"] = sum(p["checkedTids"] for row in samples for p in row["processes"].values())
+        _save(args.output, run, "cpu-partition", evidence)
+
+
+def _cumulative(runtime, model, settings):
+    """Sample only outside the timed workload. Native rates reset on observation."""
+    from http.client import HTTPException
+    from vastarmorai_mcp_materials import embedding_client
+    from vastarmorai_service_manager import analytics_sampler
+
+    sample = {}
+    for role in ("main", "embedding"):
+        started = time.monotonic_ns()
+        try:
+            if role == "main":
+                with httpx.Client(base_url=runtime["endpoints"]["llama"], timeout=1, trust_env=False) as client:
+                    response = client.get("/metrics", params=dict(model=model, autoload="false"))
+                    values, rounding = analytics_sampler._counts(response.raise_for_status().text)
+                    counts = dict(prompt=values[0] if not rounding[0] else None,
+                                  predicted=values[2] if not rounding[2] else None)
+            else:
+                counts = dict(prompt=analytics_sampler._input_count(embedding_client.request_metrics(settings)))
+        except (OSError, ValueError, RuntimeError, HTTPException, httpx.HTTPError):
+            counts = {}
+        sample[role] = dict(probeNs=time.monotonic_ns() - started, counts=counts)
+    return sample
+
+
+def _deltas(before, after):
+    result = {}
+    for role, sample in before.items():
+        values = {}
+        for key, first in sample["counts"].items():
+            last = after[role]["counts"].get(key)
+            values[key] = last - first if first is not None and last is not None and last >= first else None
+        result[role] = values
+    return result
+
+
+def _documents(args, client, gateway, db, logs, run, *, runtime=None):
     from tests import vision_index_probe as probe
     from vastarmorai_mcp_materials import database
 
@@ -646,33 +1195,45 @@ def _documents(args, client, gateway, db, logs, run):
     instance, settings = probe._instance(db, gateway)
     if instance != run:
         raise ValueError("后台实例换代")
+    if runtime:
+        worker = _main_worker(runtime, args.model)
+        before = _cumulative(runtime, args.model, settings)
     expected = {}
-    origin = _clock_offset()
-    started = time.monotonic_ns()
-    deadline = started + args.timeout * 10**9
+    assess = not args.official and (args.images or getattr(args, "matrix", False))
     if args.official:
         _, docs = _official_ready(db)
         expected = docs.keys()
         if any(docs.values()):
             raise ValueError("官网种子非冷启动")
+        digest = _official_digest(db)
+    origin = _clock_offset()
+    started = time.monotonic_ns()
+    deadline = started + args.timeout * 10**9
+    if args.official:
         _request_official(client)
     else:
         for i in range(1, 49 if args.separate else 2):
             expected.update(upload(client, gateway, db, i, 1 if args.separate else 48,
-                                   images=args.images, tickets=args.tickets))
+                                   images=args.images, tickets=args.tickets,
+                                   prepared=args.prepared[i - 1] if getattr(args, "matrix", False) else None))
             if args.separate:
                 while len(knowledge_live._status(client)["entries"]) != i:
                     if time.monotonic_ns() >= deadline:
                         raise TimeoutError("无法确认分批录入结果")
                     time.sleep(.25)
     result = dict(complete=False, processed=0, firstNs=started, submitted=len(expected))
-    if not args.official:
-        result["inputSha256"] = _input_digest(expected)
+    result["inputSha256"] = digest if args.official else _input_digest(expected)
+    if getattr(args, "matrix", False) and result["inputSha256"] != args.input_digest:
+        raise ValueError("提交的样本与预先固定的输入摘要不同")
     published = None
     eligible = None
     ticket_query = None
+    progress = []
     while time.monotonic_ns() < deadline:
-        if status(client)["visionProgress"].get("unreleased"):
+        current = status(client)
+        if (joint := current.get("jointProgress")) and (not progress or joint != progress[-1]["snapshot"]):
+            progress.append(dict(observedNs=time.monotonic_ns(), snapshot=joint))
+        if current["visionProgress"].get("unreleased"):
             raise RuntimeError("后台槽位未释放")
         if args.official:
             head, docs = _official_ready(db, expected)
@@ -684,7 +1245,8 @@ def _documents(args, client, gateway, db, logs, run):
                 raise RuntimeError("录入任务失败或取消")
             result["processed"] = sum(e["state"] == "ready" for e in rows["entries"])
             head = database.head(db)
-            ready = rows["revision"] == head.revision and _manual_ready(rows, expected, tickets=args.tickets)
+            ready = rows["revision"] == head.revision and _manual_ready(
+                rows, expected, tickets=args.tickets, assess=assess)
         if ready and head.revision != initial.revision:
             if published != head.revision:
                 published = head.revision
@@ -707,14 +1269,22 @@ def _documents(args, client, gateway, db, logs, run):
                             continue
                         ticket_query = _ticket_query(decisions)
                         result.update(eligible=len(eligible), queryTicket=ticket_query[1])
-                    else:
+                    elif not assess:
                         _check_published_samples(source)
                     result.update(verifiedFiles=len(rows["entries"]),
                                   verifiedBatches=len({e["dataset"] for e in rows["entries"]}),
                                   completedJobs=sum(j["action"] in ("import", "enrich") for j in rows["jobs"]))
             options = dict(official=args.official, images=args.images, eligible=eligible)
+            if assess:
+                options["receipts"] = rows
             verified = _stable_vectors(client, db, head, settings, **options)
             if verified is not None:
+                if args.official or assess:
+                    result["scope"] = verified[4]
+                    _save(args.output, run, "scope", result["scope"])
+                    if args.images:
+                        ticket_query = _scan_query(result["scope"])
+                        result["queryRpm"] = int(ticket_query[1])
                 indexed = time.monotonic_ns()
                 if indexed >= deadline:
                     break
@@ -744,9 +1314,31 @@ def _documents(args, client, gateway, db, logs, run):
     raw = [r for r in native_intervals(logs, run, "llama")
            if started + origin <= r["startNs"] < r["endNs"] <= until + origin]
     result["mainWitnesses"] = peak(raw)
+    if runtime:
+        result["jointProgress"] = progress
+        after = _cumulative(runtime, args.model, settings)
+        if _main_worker(runtime, args.model) != worker or probe._instance(db, gateway) != (run, settings):
+            raise ValueError("驻留模型进程在测量窗口中已更换")
+        result["counters"] = dict(before=before, after=after, deltas=_deltas(before, after))
+        embedding = [r for r in native_intervals(logs, run, "embedding")
+                     if started + origin <= r["startNs"] <= r["endNs"] <= until + origin]
+        result.update(mainWorker=worker, embeddingGeneration=_embedding_generation(settings),
+                      embeddingWitnesses=peak(embedding),
+                      jointWitness=probe.joint_overlap(raw, embedding, settings,
+                                                       main_pid=runtime["processes"]["llama"]["pid"],
+                                                       main_worker=worker))
+        if result["complete"] and not (args.baseline or args.reference):
+            commits = _commits(logs, run, settings.pid, started, until, head, verified[5])
+            result["committed"] = commits["committed"]
+            result["sixInputBatch"] = commits["sixInputBatch"]
+            _save(args.output, run, "commits", commits)
+        _save(args.output, run, "native", dict(llama=raw, embedding=embedding,
+                                                schedule=_timeline(logs, run, started, until)))
+    expected_text = sum(bool(d["text"]) for d in result.get("scope", {}).values()) if assess else 48
+    source_key = "knowledgeText" if runtime and not args.baseline else "text"
     if result["complete"] and (not raw or result["stages"].get("validity", {}).get("items", 0) < len(expected)
-                               or not args.official and result["stages"]["text"]["items"] < 48
-                               or args.images and result["stages"]["image"]["items"] < 48):
+                               or not args.official and result["stages"].get(source_key, {}).get("items", 0) < expected_text
+                               or args.images and result["stages"]["image"]["items"] < result["vectors"]["image"]):
         raise ValueError("缺少覆盖本轮独立输入的阶段计时或原生任务证据")
     return result
 
@@ -790,7 +1382,7 @@ def _baseline_readback(logs, run, settings, start, end, offset, *, official):
 
 
 async def _readback(gateway, args, head, logs, run, settings, deadline, ticket_query=None):
-    from tests.vision_index_probe import semantic_hits
+    from tests.vision_index_probe import SemanticFailure, _semantic_rows, metrics_probe_ns, semantic_hits
 
     async with customer_stack.connect(gateway, args.model) as client:
         offset = _clock_offset()
@@ -802,6 +1394,8 @@ async def _readback(gateway, args, head, logs, run, settings, deadline, ticket_q
         else:
             query = ticket_query[0] if ticket_query else _reading(0, args.images)
             pattern = re.escape(ticket_query[1]) + r"(?!\d)" if ticket_query else r"(?<![\d.])1200\s*RPM\b"
+            if args.images:
+                pattern = r"(?<![\d.])" + re.escape(ticket_query[1]) + r"\s*RPM\b"
             answer = await client.session.call_tool("get_knowledge_info", {"query": query})
             data = answer.structuredContent or {}
             match = (not answer.isError and (data.get("materialsVersion"), data.get("materialsEpoch"))
@@ -809,26 +1403,30 @@ async def _readback(gateway, args, head, logs, run, settings, deadline, ticket_q
                      and any(re.search(pattern, r["content"], re.IGNORECASE)
                              for r in data.get("results", ())))
         end = time.monotonic_ns()
-    if not match:
-        raise ValueError("未在最终发布修订上检索到样本")
     await asyncio.sleep(.1)
     if args.baseline:
+        if not match:
+            raise ValueError("未在最终发布修订上检索到样本")
         return _baseline_readback(logs, run, settings, start, end, offset, official=args.official)
-    calls = semantic_hits(logs, run, settings.pid, start, end, 1,
+    calls = semantic_hits(logs, run, settings.pid, start, end, 1, settings=settings, offset=offset,
+                          reference=getattr(args, "reference", False),
                           source="official" if args.official else "knowledge")
     if not calls or any(call["started"] != settings.started for call in calls):
         raise ValueError("检索模型代次不一致")
-    return dict(firstNs=start, lastNs=end, calls=calls, scoring="scored")
+    if not match:
+        raise SemanticFailure("未在最终发布修订上检索到样本", _semantic_rows(logs, run, start, end))
+    return dict(firstNs=start, lastNs=end, calls=calls, scoring="scored", hit=True,
+                metricsProbeNs=metrics_probe_ns(calls))
 
 
 def _foreground(logs, run, settings, start, end, calls, offset):
-    """Require a one-to-one mapping of eight calls to one simultaneous, foreground-only native wave."""
+    """Record observable native work. Short requests may finish before the last batch is sent."""
     from tests import vision_index_probe as probe
 
     _check_clock(offset)
-    if (len(calls) != 8 or any(c["pid"] != settings.pid or c["started"] != settings.started for c in calls)
-            or max(c["sentNs"] for c in calls) >= min(c["headersNs"] for c in calls)):
-        raise ValueError("没有同时在途的八路语义检索")
+    if len({c["queryIndex"] for c in calls}) != 8 or any(
+            c["pid"] != settings.pid or c["started"] != settings.started for c in calls):
+        raise ValueError("八路语义检索未在同一模型代次完成")
     seen = False
     for path in (logs / run).glob("supervisor.log*"):
         with path.open("rb") as stream:
@@ -842,15 +1440,15 @@ def _foreground(logs, run, settings, start, end, calls, offset):
         raise ValueError("没有本次进程的后台索引记录，无法确认纯前台窗口")
     rows = [row for row in native_intervals(logs, run, "embedding")
             if row["endNs"] >= start + offset - 1_000_000 and row["startNs"] <= end + offset]
-    if (len(rows) != 8 or any(row["endNs"] > end + offset for row in rows)
-            or len({row["port"] for row in rows}) != 1
-            or any(not 0 <= row["slot"] < settings.parallel for row in rows)
-            or not probe._native_overlap(rows, set(), calls, settings.pid, offset)):
-        raise ValueError("未观察到同一模型八个原生任务在检索期间同时执行")
+    port = getattr(settings, "worker_port", None)
+    if (len({row["port"] for row in rows}) > 1 or any(
+            row["pid"] != settings.pid or port and row["port"] != port
+            or not 0 <= row["slot"] < settings.parallel for row in rows)):
+        raise ValueError("原生任务不属于本次受管嵌入模型")
     return rows
 
 
-async def semantic_trials(gateway, model, db, *, mixed=False, timeout=90, foreground=2):
+async def semantic_trials(gateway, model, db, *, mixed=False, timeout=90, foreground=2, exhausted=None, sample=None):
     """Prepare MCP connections before arming the native-slot measurement."""
     from contextlib import AsyncExitStack
     from tests import vision_index_probe as probe
@@ -862,26 +1460,52 @@ async def semantic_trials(gateway, model, db, *, mixed=False, timeout=90, foregr
         clients = [await stack.enter_async_context(customer_stack.connect(gateway, model)) for _ in range(n)]
         if mixed:
             loop = asyncio.get_running_loop()
+            stop = Event()
 
             def query(i):
-                return asyncio.run_coroutine_threadsafe(_query(clients[i].session, i), loop).result(5)
+                if stop.is_set():
+                    raise CancelledError
+                future = asyncio.run_coroutine_threadsafe(_query(clients[i].session, i), loop)
+                if sample is not None and i == 0:
+                    sample.set()
+                deadline = time.monotonic() + 5
+                try:
+                    while not wait([future], timeout=.05).done:
+                        if stop.is_set():
+                            raise CancelledError
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("前台语义检索未在运行时限内完成")
+                    return future.result()
+                finally:
+                    future.cancel()
 
-            handler = probe.mixed_slots if n == 2 else probe.release_slots
-            return await asyncio.to_thread(handler, db, gateway, query, timeout=timeout, foreground=n)
+            handler = probe.mixed_slots if n <= 2 else probe.release_slots
+            try:
+                return await asyncio.to_thread(handler, db, gateway, query, timeout=timeout, foreground=n,
+                                               stop=stop, exhausted=exhausted)
+            finally:
+                # Cancelling the asyncio task alone leaves its synchronous worker
+                # running until the original deadline, including during SIGINT shutdown.
+                stop.set()
         if not settings.parallel or settings.parallel < n or probe._busy(settings, settings.parallel):
             raise ValueError("八路纯前台测试需要空闲的嵌入模型")
         offset = _clock_offset()
         start = time.monotonic_ns()
+        if sample is not None:
+            sample.set()
         replies = await asyncio.gather(*(_query(c.session, i) for i, c in enumerate(clients)))
         end = time.monotonic_ns()
         if probe._busy(settings, settings.parallel) or probe._instance(db, gateway) != (run, settings):
             raise ValueError("检索期间嵌入模型切换或存在未释放槽位")
-        if not all(replies):
-            raise ValueError("并发检索未全部返回已核验的官网内容")
         await asyncio.sleep(.1)
-        calls = probe.semantic_hits(logs, run, settings.pid, start, end, n, source="official")
+        calls = probe.semantic_hits(logs, run, settings.pid, start, end, n, source="official",
+                                    settings=settings, offset=offset)
+        if not all(replies):
+            raise probe.SemanticFailure("并发检索未全部返回已核验的官网内容", probe._semantic_rows(logs, run, start, end))
         native = _foreground(logs, run, settings, start, end, calls, offset)
-        return dict(run=run, hits=n, firstNs=start, lastNs=end, offsetNs=offset, calls=calls, native=native)
+        return dict(run=run, hits=n, firstNs=start, lastNs=end, offsetNs=offset, calls=calls,
+                    metricsProbeNs=probe.metrics_probe_ns(calls),
+                    native=native, peak=len(peak(native)) if native else None)
 
 
 def _save(output, run, name, payload):
@@ -907,8 +1531,8 @@ def _interactive(args, root, client, gateway, db, password, logs, run):
         file.write(password)
     print(f"ROOT={root} run={run} db={db} logs={logs}", flush=True)
     print("Remove browser-login to stop. action = low | upload | single | index | official | semantic | mixed | "
-          "release3 | release6 | chat | main2 | main3 | main6 | report | "
-          "latency1 | latency2 | latency3 | latency6 | prefill | early", flush=True)
+          "release3..8 | chat | main2 | main3 | main5 | main6 | main7 | main8 | main16 | report | "
+          "latency1 | latency2 | latency3 | latency6 | latency8 | prefill | early", flush=True)
     deadline = time.monotonic() + args.timeout
     batch = 1
     try:
@@ -929,8 +1553,9 @@ def _interactive(args, root, client, gateway, db, password, logs, run):
                     _rebuild(client, gateway, db)
                 elif label == "official":
                     _request_official(client)
-                elif label in ("main2", "main3", "main6", "latency1", "latency2", "latency3", "latency6",
-                               "prefill", "early"):
+                elif label in ("main2", "main3", "main5", "main6", "main7", "main8", "main16",
+                               "latency1", "latency2", "latency3", "latency6",
+                               "latency8", "prefill", "early"):
                     from tests import materials_latency
 
                     _, runtime = materials_live._runtime(db, gateway)
@@ -938,17 +1563,17 @@ def _interactive(args, root, client, gateway, db, password, logs, run):
                         raise RuntimeError("主模型测试实例已变化")
                     if label.startswith("main"):
                         result = materials_latency.mixed_chat(client, gateway, runtime, logs, model=args.model,
-                                                             foreground=int(label[-1]))
+                                                             foreground=int(label.removeprefix("main")), timeout=args.timeout)
                     else:
                         settings = installed.sync_settings(client)["settings"]
                         requested = {k: settings.get(v, "auto") for k, v in materials_stages.FIELDS.items()}
                         result = materials_latency._public(materials_latency.wave_preemption(
                             client, gateway, "", runtime, logs, width=6, purpose="understand",
-                            foreground=int(label[-1]) if label.startswith("latency") else 6,
+                            foreground=int(label[-1]) if label.startswith("latency") else 8,
                             prefill=label == "prefill", early=label == "early", model=args.model, requested=requested,
                         ))
                     _save(args.output, run, f"{label}-{time.monotonic_ns()}", result)
-                elif label in ("semantic", "mixed", "release3", "release6"):
+                elif label in ("semantic", "mixed") or re.fullmatch("release[3-8]", label):
                     n = int(label[-1]) if label.startswith("release") else 2
                     result = asyncio.run(semantic_trials(gateway, args.model, db, mixed=label != "semantic",
                                                          foreground=n))
@@ -964,6 +1589,7 @@ def _interactive(args, root, client, gateway, db, password, logs, run):
                 else:
                     raise ValueError("未知的测试操作")
             except (OSError, ValueError, RuntimeError, httpx.HTTPError, AssertionError, ExceptionGroup) as exc:
+                _failure(args.output, run, exc)
                 print("Failed", label, type(exc).__name__, str(exc)[:150], flush=True)
             else:
                 print("Done", label, flush=True)
@@ -981,40 +1607,214 @@ def _report_tickets(documents):
               "eligible median items/s", median(r["eligiblePerSecond"] for r in rows))
 
 
-def _run(args):
-    from dataclasses import asdict
+def _failure(output, run, exc):
+    payload = dict(error=type(exc).__name__, complete=False)
+    # MCP session cleanup and task groups can wrap the original failure more than once.
+    pending = [exc]
+    while pending:
+        error = pending.pop()
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+        if hasattr(error, "evidence"):
+            payload.setdefault("semantic", []).append(error.evidence)
+        if hasattr(error, "foreground_evidence"):
+            payload.setdefault("foreground", []).append(error.foreground_evidence)
+    _save(output, run, f"failure-{time.monotonic_ns()}", payload)
 
-    runs = []
-    for turn in range(1 if args.hold else args.rounds):
-        resources = {}
-        args.record_peaks = lambda peaks: resources.update(asdict(peaks))
+
+def _search_exhausted(client, expected):
+    """Only the fixed 48-file run can establish that no more index work can arrive."""
+    try:
+        response = client.get(API + "/knowledge/status", timeout=.5)
+        if response.status_code == 409:
+            return False
+        rows = response.raise_for_status().json()
+        if (len(expected) != 48 or not _manual_ready(rows, expected, assess=True)
+                or any(e["state"] != "ready" or e["pending"] for e in rows["entries"])
+                or any(job["status"] != "completed" for job in rows["jobs"])):
+            return False
+        index = rows.get("knowledgeIndex") or {}
+        if (index.get("revision") != rows["revision"] or index.get("reason") or not index.get("textTotal")
+                or any(index.get(k + "Done") != index.get(k + "Total") for k in ("text", "image", "officialImage"))):
+            return False
+        info = client.get(API + "/status", timeout=.5).raise_for_status().json()
+    except httpx.TimeoutException:
+        return False
+    progress = info.get("indexProgress") or {}
+    return bool(info.get("revision") == rows["revision"] and info.get("hybridStatus") == "ready"
+                and progress.get("total") and progress.get("done") == progress["total"]
+                and (info.get("embeddingProgress") or {}).get("parallelActive") == 0)
+
+
+def _mixed_search(args, client, gateway, db, logs, runtime, *, sample=None):
+    from tests import vision_index_probe as probe
+
+    run = runtime["runId"]
+    identity = probe._instance(db, gateway)
+    worker = _main_worker(runtime, args.model)
+    offset = _clock_offset()
+    started = time.monotonic_ns()
+    expected = upload(client, gateway, db)
+    report = asyncio.run(semantic_trials(gateway, args.model, db, mixed=True,
+                                         timeout=args.timeout, foreground=args.mixed_search, sample=sample,
+                                         exhausted=lambda: _search_exhausted(client, expected)))
+    if (identity[0] != run or identity != probe._instance(db, gateway)
+            or worker != _main_worker(runtime, args.model)):
+        raise ValueError("混合检索窗口内模型代次发生变化")
+    _check_clock(offset)
+    # Only pair tasks launched before the first foreground query, including
+    # those whose logged release occurs during the query.
+    def original(role):
+        return [r for r in native_intervals(logs, run, role)
+                if started + offset <= r["startNs"] < report["firstNs"] + offset - 1_000_000]
+
+    report["jointWitness"] = probe.joint_overlap(original("llama"), original("embedding"), identity[1],
+                                                  main_pid=runtime["processes"]["llama"]["pid"],
+                                                  main_worker=worker)
+    return report
+
+
+def _check_refill(report, foreground):
+    if foreground not in (3, 5, 6, 7):
+        return
+    width = 8 - foreground
+    recovery = report["recovery"]
+    ended = recovery["endedNs"]
+    cutoff = ended + recovery["idleSeconds"] * 10**9
+    traces = report["foregroundRequests"]
+    clear = ended
+    if foreground == 6:
+        pause = report["suspended"]
+        queued = [t for t in traces if t.get("mainNativeQueue")]
+        clear = max((t["endNs"] for t in queued), default=0)
+        if (len(queued) != 4 or any(t.get("mainPinned") is not (i < 2) or t.get("mainNativeQueue") is not (i >= 2)
+                                    for i, t in enumerate(traces))
+                or clear != report.get("queueClearedNs") or not pause.get("observedNs", clear) < clear <= ended
+                or pause.get("wave") != report.get("wave") or not report.get("wave")
+                or recovery.get("wave", 0) <= pause["wave"]):
+            raise ValueError("恢复派发缺少排队结束或新波次证据")
+    if (len(report["busy"]) != 8 or len(traces) != foreground
+            or recovery["budget"] != 6 or recovery["foreground"] or recovery["waiting"]
+            or not recovery["beforeIdle"] or ended != max(t["endNs"] for t in traces)
+            or not ended <= recovery["budgetObservedNs"] < cutoff
+            or not recovery["budgetObservedNs"] <= recovery["observedNs"]
+            or not clear < recovery["request"] <= recovery["dispatchedNs"] <= recovery["authorizedNs"]
+            <= recovery["submittedNs"] <= recovery["outboundNs"] < cutoff
+            or not recovery["outboundNs"] < recovery["acceptedNs"] <= recovery["observedNs"]):
+        raise ValueError("未在完整空闲周期前恢复派发")
+    if foreground == 6:
+        pause = report["suspended"]
+        if "completedNs" in recovery and (recovery["nativeTask"] < 0 or not recovery["outboundNs"]
+                < recovery["signalNs"] <= recovery["acceptedNs"] <= recovery["completedNs"]
+                <= recovery["deliveredNs"] <= recovery["observedNs"]):
+            raise ValueError("已结束的恢复任务缺少原生确权或完整交付")
+        if (report["queued"] != 4 or report["retained"] != 6 or report["completed"] != 6
+                or pause["budget"] or pause["foreground"] != 6 or pause["nativeQueued"] != 4):
+            raise ValueError("未确认前台排队时暂时停发")
+    elif (report["backgroundLimit"] != width or report["queued"] != 0
+          or any(row["completed"] != width or row["retained"] != width for row in (report, report["refill"]))):
+        raise ValueError("未确认真实动态补位、完成交付及临时停发后的恢复")
+
+
+def _trial(args, turn):
+    from dataclasses import asdict
+    from tests import materials_latency, vision_index_probe as probe
+
+    resources = {}
+    args.record_peaks = lambda peaks: resources.update(asdict(peaks))
+    run = "startup"
+    trial = None
+    try:
         with installed.workspace(args.work_root, "knowledge-live-") as root:
-            cli = _baseline_cli(root) if args.baseline else args.cli
+            cli = _baseline_cli(root, reference=args.reference) if args.baseline or args.reference else args.cli
             snapshot = _official_snapshot(root) if args.official else None
             with installed.deployment(cli, root / "stack", args, snapshot) as (client, gateway, db, password):
-                _, runtime = materials_live._runtime(db, gateway)
+                directory, runtime = materials_live._runtime(db, gateway)
                 run, logs = runtime["runId"], db.parents[2] / "state/logs"
+                matrix = getattr(args, "matrix", False)
+                if args.reference or matrix:
+                    import psutil
+
+                    checkout = root / "baseline" if args.reference else installed.smoke.PROJECT
+                    if Path(psutil.Process(runtime["supervisor"]["pid"]).cwd()) != checkout:
+                        raise ValueError("运行中的监管进程不属于当前对照源码目录")
                 presets = _preset_evidence(Path(runtime["configPath"]), args.model)
+                if (args.cli or matrix) and presets["maxConcurrentModelRequests"] != 16:
+                    raise ValueError("隔离网关未使用 16 路普通模型请求额度")
                 if args.hold:
                     _save(args.output, run, "presets", presets)
                     _interactive(args, root, client, gateway, db, password, logs, run)
                 else:
                     _, total = installed._index_ready(client, gateway, db)
-                    index, = index_trials(logs, run, total)
-                    trial = dict(run=run, round=turn + 1, index=index, official=args.official, separate=args.separate,
+                    identity = probe._instance(db, gateway)
+                    if identity[0] != run:
+                        raise ValueError("索引运行号发生变化")
+                    index, = index_trials(logs, run, total, settings=identity[1], legacy=args.baseline)
+                    if probe._instance(db, gateway) != identity:
+                        raise ValueError("读取索引日志期间嵌入进程已更换")
+                    presets["embedding"]["renderedSha256"] = sha256(
+                        (directory / run / "materials-embedding.ini").read_bytes()).hexdigest()
+                    trial = dict(run=run, round=turn, index=index, official=args.official, separate=args.separate,
                                  images=args.images, tickets=args.tickets, comparisonOnly=args.baseline, presets=presets,
                                  preloadSeconds=_PRELOAD_SECONDS if args.official else 0,
-                                 source=_BASELINE if args.baseline else "candidate")
-                    if not args.index_only:
-                        installed._wait_review_policy(client)
-                        _set_low(client)
-                        trial["documents"] = _documents(args, client, gateway, db, logs, run)
-                    runs.append(trial)
+                                 source=REFERENCE if args.reference else _BASELINE if args.baseline else "candidate")
+                    pressure = args.foreground or args.mixed_chat or args.mixed_search or args.semantic
+                    if matrix or pressure:
+                        workers = _cpu_evidence(logs, runtime, args.model, identity[1], presets,
+                                                required=matrix or args.verify_cpu_partition)
+                        trial["cpuWorkers"] = workers
+                        _save(args.output, run, "cpu", dict(workers=workers, presets=presets))
+                    if args.semantic:
+                        # A ready cache is published before MCP refreshes its immutable snapshot.
+                        time.sleep(_PRELOAD_SECONDS)
+                    elif not args.index_only:
+                        installed._wait_review_policy(client, latency_sample=args.foreground)
+                        if not args.foreground:
+                            _set_low(client)
+                    if pressure:
+                        monitor = (_verify_partition(args, trial, runtime, identity[1], db, gateway)
+                                   if args.verify_cpu_partition else nullcontext())
+                        with monitor as sample:
+                            if args.foreground:
+                                trial["overflow"] = materials_latency.foreground_overflow(
+                                    gateway, runtime, logs, model=args.model, timeout=args.timeout)
+                            elif args.semantic:
+                                trial["semantic"] = asyncio.run(semantic_trials(gateway, args.model, db, sample=sample))
+                            elif args.mixed_search:
+                                trial["semantic"] = _mixed_search(args, client, gateway, db, logs, runtime, sample=sample)
+                            else:
+                                upload(client, gateway, db)
+                                trial["mixed"] = materials_latency.mixed_chat(
+                                    client, gateway, runtime, logs, model=args.model,
+                                    foreground=args.mixed_chat, timeout=args.timeout)
+                                if presets["main"]["parallel"] != 8 or trial["mixed"]["total"] != 8:
+                                    raise ValueError("主模型混合测试需要八个实际槽位")
+                                _check_refill(trial["mixed"], args.mixed_chat)
+                    elif not args.index_only:
+                        trial["documents"] = _documents(args, client, gateway, db, logs, run, runtime=runtime)
+                        if trial["documents"]["embeddingGeneration"] != index["generation"]:
+                            raise ValueError("初始索引与处理资料的嵌入进程代次不同")
+                        if matrix and (trial["documents"]["mainWorker"] != workers["main"]
+                                       or any(_worker_cpus(w) != presets[k]["allowedCpus"] for k, w in workers.items())):
+                            raise ValueError("资料测量期间驻留进程或可用 CPU 发生变化")
                     _save(args.output, run, "trial", trial)
         _save(args.output, run, "resources", resources)
+        if resources.get("worker_lost"):
+            raise RuntimeError("主模型驻留进程在本轮运行期间退出")
+        return trial
+    except BaseException as exc:
+        _failure(args.output, run, exc)
+        raise
+
+
+def _run(args):
+    runs = []
+    for turn in range(1 if args.hold else args.rounds):
+        if trial := _trial(args, turn + 1):
+            runs.append(trial)
     if runs:
         print("Index median items/s", median(r["index"]["itemsPerSecond"] for r in runs))
-        if not args.index_only:
+        if not (args.index_only or args.foreground or args.mixed_chat or args.semantic or args.mixed_search):
             if not all(r["documents"]["complete"] for r in runs):
                 raise TimeoutError("资料端到端处理未完成，不能判定通过")
             if args.tickets:
@@ -1023,28 +1823,50 @@ def _run(args):
                 print("Documents median items/s", median(r["documents"]["itemsPerSecond"] for r in runs))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def _parser(description=__doc__, *, matrix=False):
+    parser = argparse.ArgumentParser(description=description)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--cli", type=Path)
-    source.add_argument("--baseline-da2b3472", action="store_true", dest="baseline",
-                        help="仅用于从固定原版提交启动吞吐对照，不验收候选版本")
+    if not matrix:
+        source.add_argument("--baseline-da2b3472", action="store_true", dest="baseline",
+                            help="仅用于从固定原版提交启动吞吐对照，不验收候选版本")
+        source.add_argument("--baseline-f95b8ee", action="store_true", dest="reference",
+                            help="从固定的同预设基线运行，核验原评分记录")
     for name in ("llama-install", "models-root", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     model_presets.arguments(parser)
     parser.set_defaults(model="Qwen3.8-27B", installed=False, live=True, materials_only=True, browser=False,
                         hybrid=True, full_update=False, latency=False, work_root=installed.smoke.PROJECT / "build")
     parser.add_argument("--timeout", type=int, default=3600, help="单轮录入或交互等待时限，单位秒")
+    parser.set_defaults(rounds=3, hold=False, index_only=False, separate=False, images=False, baseline=False,
+                        tickets=False, foreground=False, mixed_chat=None, semantic=False, mixed_search=None,
+                        official=False)
+    return parser
+
+
+def main():
+    parser = _parser()
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--verify-cpu-partition", action="store_true",
+                        help="按物理核核对候选压力场景的主模型 50%%、嵌入模型 30%% 分区和剩余预留核")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--index-only", action="store_true")
     modes.add_argument("--official", action="store_true")
     modes.add_argument("--separate", action="store_true")
     modes.add_argument("--images", action="store_true")
     modes.add_argument("--tickets", action="store_true", help="复测原始 48 份单号，按实测公开范围补齐并核对向量")
+    modes.add_argument("--foreground", action="store_true", help="纯前台 16 路聊天并核验满额时第 17 路被拒绝")
+    modes.add_argument("--mixed-chat", type=int, choices=(2, 3, 5, 6, 7, 8, 16), help="后台与指定数量的前台聊天共享八槽")
+    modes.add_argument("--semantic", action="store_true", help="纯前台 8 路 MCP 评分与命中")
+    modes.add_argument("--mixed-search", type=int, choices=range(1, 9), help="6 路后台嵌入期间的并发 MCP 检索")
     args = parser.parse_args()
-    if args.hold and (args.baseline or args.index_only or args.separate or args.images or args.tickets):
+    pressure = args.foreground or args.mixed_chat or args.semantic or args.mixed_search
+    if args.verify_cpu_partition and not pressure:
+        parser.error("--verify-cpu-partition 需要 --foreground、--mixed-chat、--semantic 或 --mixed-search")
+    if (pressure or args.hold) and not args.cli:
+        parser.error("交互和前台压力验收仅适用于候选版本")
+    if args.hold and (pressure or args.index_only or args.separate or args.images or args.tickets):
         parser.error("--hold 只能与 --official 或默认数据集搭配")
     if not __debug__ or sys.platform != "linux":
         parser.error("需要启用断言的 Linux 环境")

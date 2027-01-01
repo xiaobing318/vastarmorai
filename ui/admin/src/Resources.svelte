@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { readableError, statusLabel, type Localize } from './api';
   import ResourceModel from './ResourceModel.svelte';
+  import JointStatus from './JointStatus.svelte';
   import ResourceSettings from './ResourceSettings.svelte';
   import ResourceTrend from './ResourceTrend.svelte';
   import {
@@ -358,6 +359,9 @@
     </div>
 
     <h2 class="res-section">{t('模型与吞吐', 'Models and throughput')}</h2>
+    {#if report?.jointProgress && !hostOld}
+      <JointStatus {t} progress={report.jointProgress} />
+    {/if}
     {#each latest.models ?? [] as model (modelKey(model) ?? model)}
       {@const key = modelKey(model) ?? ''}
       <ResourceModel {t} {samples} {now} {hostOld} {model} name={modelTitle(model)} status={status(model.status)}

@@ -414,7 +414,7 @@ async def test_hard_interrupt_does_not_wait_for_slow_ownership_probe(trial, monk
     elif cause == "revision":
         server.revision = "changed"
     elif cause == "index":
-        server.scheduler.embedding._report("building", 1, 2, "")
+        server.scheduler.embedding._report("starting", 0, 0, "加载嵌入模型")
     elif cause == "index-revision":
         server.scheduler.embedding._indexed("old")
         server.scheduler.embedding._report("ready", 1, 1, "")

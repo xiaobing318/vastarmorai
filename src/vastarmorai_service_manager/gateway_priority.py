@@ -150,7 +150,7 @@ class InferenceHandoff:
         if wave and (wave < self._wave or wave == self._wave and self._released.is_set()):
             return {}
         result = self.slots.command(wave, lease, time.monotonic() + self.LEASE)
-        if lease.get("abandon") is True and not self.slots.wave:
+        if (lease.get("abandon") is True or wave and lease.get("invalidate") is True) and not self.slots.wave:
             self.observe(-self._wave)
         elif wave and self.slots.wave == wave:
             self.observe(wave)

@@ -3,6 +3,7 @@
   import type { Localize } from './api';
   import { label, schedulingReason, type Overview } from './materials';
   import ParallelStatus from './ParallelStatus.svelte';
+  import JointStatus from './JointStatus.svelte';
 
   let { t, overview }: { t: Localize; overview: Overview | null } = $props();
   const hybridStatus = $derived(overview?.hybridStatus);
@@ -76,6 +77,9 @@
         {/if}
         {#if progressReason}<span>{runtimeMessage(progressReason, t)}</span>{/if}
       </span>
+    {/if}
+    {#if overview?.jointProgress && hybridStatus && hybridStatus !== 'disabled'}
+      <JointStatus {t} progress={overview.jointProgress} />
     {/if}
     {#if vision}
       <ParallelStatus {t} progress={vision} title={t('资料理解并发', 'Analysis concurrency')} {calibration} />

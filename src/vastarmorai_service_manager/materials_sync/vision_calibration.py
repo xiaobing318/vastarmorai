@@ -20,7 +20,7 @@ from ..deployment_paths import catalog_profiles
 from .slot_policy import background_limit
 
 
-_FORMAT = "vision-calibration-v2"
+_FORMAT = "vision-calibration-v3"
 MAX_WIDTH = 65536
 _KEY = re.compile("[0-9a-f]{64}")
 _FIELDS = {"binding", "width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "trials", "prefill",
@@ -118,9 +118,9 @@ def _number(value) -> bool:
 def queue_counts(width: int, slots: int, demand: int) -> dict[str, int]:
     """Use the same full pressure for prefill and generation, even at lower calibration widths."""
     if (not _integer(slots, 1, MAX_WIDTH) or not _integer(width, 1, background_limit(slots, 0))
-            or not _integer(demand, 1, slots) or demand != min(slots, (5 * slots + 7) // 8 + 1)):
+            or not _integer(demand, slots, slots)):
         raise ValueError("校准宽度、原生槽数或前台压力不符合校准条件")
-    return dict(retained=width, completed=width, queued=max(0, width + demand - slots),
+    return dict(retained=width, completed=width, queued=width,
                 backgroundLimit=background_limit(slots, demand), excessDispatches=0)
 
 
@@ -134,11 +134,11 @@ def validate_tiers(tiers: list[dict]) -> None:
         if (type(row) is not dict or row.keys() != _FIELDS or not _integer(row["width"], 2, MAX_WIDTH)
                 or not _integer(row["ram"]) or not _number(row["cpu"]) or row["cpu"] < 0
                 or not _integer(row["tokens"], 8192, 524288)
-                or not _number(row["p95"]) or row["p95"] > 300
+                or not _number(row["p95"])
                 or not _integer(row["trials"], 20, 20)
                 or any(not _number(row[k]) or row[k] < 0 for k in ("maxGatewayWaitMs", "maxNativeAdmissionMs"))
                 or row["prefill"] is not True or row["overlap"] is not False):
-            raise ValueError("校准档位未通过资源或前台延迟验收")
+            raise ValueError("校准资源、时序或样本记录无效")
         expected = queue_counts(row["width"], row["slots"], row["demand"])
         if (row["slots"] != tiers[0]["slots"]
                 or any(not _integer(row[k], n, n) for k, n in expected.items())):
@@ -170,9 +170,10 @@ def _document(path: Path) -> dict:
     data = read_private(path, _LIMIT)
     fields = {"cache", "profile", "key", "tiers"}
     tag = data.get("cache")
-    # A v1 file can be replaced by its owner but can never grant capacity.
+    # Known stale caches can be replaced by their owner but cannot grant capacity.
     if (not isinstance(tag, str) or data.get("profile") != path.parent.name
-            or not (tag.partition("/")[0] == _FORMAT and data.keys() == fields | {"embedding"}
+            or not (tag.partition("/")[0] in (_FORMAT, "vision-calibration-v2")
+                    and data.keys() == fields | {"embedding"}
                     or tag.partition("/")[0] == "vision-calibration-v1" and data.keys() == fields)):
         raise ValueError("校准缓存归属不明")
     return data

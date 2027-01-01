@@ -21,7 +21,7 @@ from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, 
 
 from . import evidence_review, knowledge_understand as understand, official_store, reviews, reviews_cache, vision_model
 from . import official_history, official_wait, review_overlap, review_safety
-from .catalog import StaleRevision
+from .catalog import selection, StaleRevision
 from .knowledge_files import SUPPORTED_SUFFIXES, TABLE_READER, iter_fragments
 from .knowledge_images import chart_pair
 from .pipeline import analysis, contracts, progress
@@ -31,6 +31,7 @@ from .schema import encode
 from .summary_isolation import require_evidence
 from .summary_policy import EmptyMaterial, MAX_ATTEMPTS, MissingSummary
 from .vision import _Pause, _Unreleased
+from .vision_dispatch import preparation_width, producer_tasks
 
 
 _PRODUCT = "仅以“字段：值”形式提出图片独有的新证据，保留适用型号和条件。"
@@ -204,7 +205,7 @@ def _window(width):
 
 async def _wave(operations, *, invalidated=lambda: False):
     """Drain every request and its cancellation before the next phase or publication."""
-    tasks = [asyncio.create_task(operation) for operation in operations]
+    tasks = producer_tasks(operations)
     try:
         return await asyncio.gather(*tasks)
     except BaseException as exc:
@@ -1213,6 +1214,31 @@ class OfficialWorker:
                                        ((p, _checkpoint(value)) for p, value in self.comparisons.items()))
         self.revision = revision
 
+    def _prepared(self, count):
+        paths = list(islice(self.paths, count))
+        if len(paths) < 2:
+            return paths
+        # Look up only this prefix. Count each pinned copy, even a shared
+        # attachment, without opening the BLOBs or holding a reader over decode.
+        with database.reader(self.repository.path) as db:
+            _, version = selection(db, None, self.revision)
+            sizes = dict(db.execute(
+                "SELECT path,length(CAST(raw AS BLOB))+coalesce(("
+                "SELECT sum(length(data)) FROM links JOIN assets USING(version,url) "
+                "JOIN blobs ON sha256=digest WHERE links.version=d.version AND links.path=d.path),0) "
+                "FROM documents d WHERE version=? AND path IN (SELECT value FROM json_each(?))",
+                (version, encode(paths))))
+        remaining = 2 * reviews_cache.MAX_ORIGINAL_BYTES
+        for index, path in enumerate(paths):
+            if path not in sizes:
+                raise StaleRevision("官网资料已变化")
+            remaining -= sizes[path]
+            if remaining < 0:
+                # One page may reference several large originals. Its existing
+                # single-document iterator can still read them one at a time.
+                return paths[:max(index, 1)]
+        return paths
+
     async def step(self, probe, *, interleave=False):
         vision = self.vision
         additions = self.queue.additions
@@ -1283,8 +1309,8 @@ class OfficialWorker:
         # A failed atomic batch must be retried one publication at a time.
         if self.isolate:
             self.first = True
-        count = min(1 if self.isolate else width, len(self.paths), _BATCH - len(self.batch))
-        selected = list(islice(self.paths, count))
+        count = min(1 if self.isolate else preparation_width(width), len(self.paths), _BATCH - len(self.batch))
+        selected = self._prepared(count)
         active = [p for p in selected if self.failures.get(self.stamps[p], 0) < 3]
         generation = self.queue.generation
         failed = {}
@@ -1294,8 +1320,10 @@ class OfficialWorker:
             current = getattr(vision, "parallelism", 1)
             if len(active) == 1 or not current:
                 return current
-            # Multiple readers retain their original shares. Yield only displaced readers on a downshift.
-            lanes, spare = divmod(min(width, current), len(active))
+            # Extra independent documents may each queue one request. Keep
+            # page decoding at its original share and yield on a downshift.
+            slots = current if current < width else max(width, len(active))
+            lanes, spare = divmod(slots, len(active))
             if not lanes and index >= spare:
                 raise _EndTurn
             return lanes + (index < spare)

@@ -24,7 +24,7 @@
       };
       const click = async (selector) => { $(selector).click(); await settle(); };
       const path = 'state/test/run/admin-setup.code';
-      const defaults = { maxModelRequestMiB: 256, maxConcurrentModelRequests: 8,
+      const defaults = { maxModelRequestMiB: 256, maxConcurrentModelRequests: 16,
         modelRequestBodyTimeoutSeconds: 120, enableCorsProxy: false };
       const config = {
         revision: 'old', saved: defaults, defaults, effective: defaults, restartRequired: false,
@@ -107,7 +107,15 @@
         expect(document.activeElement === $('nav [role=tab]:last-child'), 'End must focus the gateway tab');
         const save = '.gateway button.primary';
         const restore = '.gateway .form-actions button:nth-child(2)';
-        expect($(save).disabled && text().includes('2 GiB'), 'Default capacity');
+        const concurrency = $('#maxConcurrentModelRequests');
+        expect($(save).disabled && concurrency.value === '16' && text().includes('4 GiB'), 'Default capacity');
+        expect(text().includes('queue for a model slot') && text().includes('HTTP 429'), 'Missing gateway queue guidance');
+        input('#maxConcurrentModelRequests', '8');
+        await settle();
+        expect(!$(save).disabled && text().includes('2 GiB'), 'Custom gateway capacity');
+        await click(restore);
+        expect($(save).disabled && concurrency.value === '16' && text().includes('4 GiB') && !writes.length,
+          'Restoring concurrency should use server defaults without saving');
         input('#maxModelRequestMiB', '1025');
         await settle();
         expect($(save).disabled && !$('#maxModelRequestMiB').validity.valid, 'Invalid value accepted');

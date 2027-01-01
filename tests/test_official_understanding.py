@@ -11,7 +11,7 @@ from tests.pipeline_responses import staged
 from tests.fixtures.manual_store import _KEY, repo
 from tests.fixtures.manual_worker import service
 from tests.fixtures.website_review import site
-from tests.fixtures.website_worker import Publisher, worker
+from tests.fixtures.website_worker import Publisher, drain, worker
 from vastarmorai_service_manager.materials_sync import knowledge_understand, official_understanding as official
 from vastarmorai_service_manager.materials_sync.catalog import StaleRevision
 from vastarmorai_service_manager.materials_sync.vision import _Pause
@@ -652,6 +652,34 @@ async def test_zero_quota_keeps_official_documents_in_order_without_charging_att
     monkeypatch.setattr(engine, "_resume", resume)
     assert await engine.step(probe)
     assert list(engine.batch) == [_KEY, other]
+
+
+async def test_independent_documents_prepare_at_most_two_waves_in_source_order(parallel, repo):
+    from tests.fixtures.manual_store import _DOC
+
+    engine, probe = parallel
+    records = {f"Products/z{i}.md": _DOC.replace("AH-TEST", f"AH-Z{i}").replace("vga/", f"z{i}/")
+               for i in range(4)}
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, records), parent)
+    before = repo.head()
+    official.request(engine.scheduler, before.revision)
+    assert await engine.step(probe)
+    expected = [_KEY, *records]
+    assert list(engine.batch) == expected[:4] and list(engine.paths) == expected[4:]
+    assert repo.head() == before
+    await drain(engine, probe)
+    assert set(repo.snapshot().official) == set(expected)
+
+
+async def test_oversized_official_source_streams_alone_without_losing_the_tail(pair, repo, monkeypatch):
+    engine, probe, other = pair
+    with monkeypatch.context() as patch:
+        patch.setattr(official.reviews_cache, "MAX_ORIGINAL_BYTES", 1)
+        assert await engine.step(probe)
+    assert list(engine.batch) == [_KEY] and list(engine.paths) == [other]
+    await drain(engine, probe)
+    assert set(repo.snapshot().official) == {_KEY, other}
 
 
 async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, monkeypatch):

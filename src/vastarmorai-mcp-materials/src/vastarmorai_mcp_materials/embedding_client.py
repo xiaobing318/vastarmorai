@@ -29,12 +29,17 @@ from .retrieval import Vector, checked_vector, document_frame, document_prompts,
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_OBSERVATION = 256 * 1024
 _REQUEST_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_request_observer", default=None)
+_MONITOR: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_monitor", default=None)
 _ADMISSION: ContextVar[Callable[[], None] | None] = ContextVar("embedding_admission", default=None)
 _CANCELLED: ContextVar[Callable[[], bool] | None] = ContextVar("embedding_cancelled", default=None)
 
 
 class InvalidImage(ValueError):
     """The local view failed validation before any request was sent."""
+
+
+class GenerationChanged(ConnectionError):
+    """A failed identity check invalidates the embedding attempt, including any busy grant."""
 
 
 class EmbeddingHTTPError(ValueError):
@@ -48,6 +53,11 @@ class EmbeddingHTTPError(ValueError):
 def observe_request(callback: Callable[[str], None]):
     """Scope transport timestamps to one worker without exposing request content."""
     return _REQUEST_OBSERVER.set(callback)
+
+
+def observe_monitor(callback: Callable[[str], None]):
+    """Keep slot and metric timestamps out of inference demand accounting."""
+    return _MONITOR.set(callback)
 
 
 def observe_admission(check: Callable[[], None]):
@@ -84,6 +94,22 @@ def _check_owner(sock: socket.socket, settings: EmbeddingSettings, deadline: flo
     except psutil.Error as exc:
         raise ConnectionError("Embedding process is unavailable") from exc
     raise ConnectionError("Embedding connection owner mismatch")
+
+
+def check_generation(settings: EmbeddingSettings) -> None:
+    """Reject a stale descriptor even when the router survived worker replacement."""
+    if settings.worker_pid is None:
+        return
+    try:
+        router = psutil.Process(settings.pid)
+        worker = psutil.Process(settings.worker_pid)
+        if (abs(router.create_time() - settings.started) < 0.001
+                and abs(worker.create_time() - settings.worker_started) < 0.001
+                and worker.ppid() == settings.pid and worker.status() != psutil.STATUS_ZOMBIE):
+            return
+    except (psutil.Error, OverflowError) as exc:
+        raise GenerationChanged("嵌入进程不可用") from exc
+    raise GenerationChanged("嵌入进程已更换")
 
 
 def _api_key(settings: EmbeddingSettings) -> str:
@@ -133,11 +159,14 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + _api_key(settings)}
             if cancelled and cancelled():
                 raise CancelledError
-            if check := _ADMISSION.get():
-                check()
+            inference = path == "/v1/embeddings"
+            if inference:
+                check_generation(settings)
+                if check := _ADMISSION.get():
+                    check()
             sock.settimeout(_remaining(deadline))
             conn.request(method, path, body=body, headers=headers)
-            observer = _REQUEST_OBSERVER.get()
+            observer = (_REQUEST_OBSERVER if inference else _MONITOR).get()
             if observer:
                 observer("sent")
             sock.settimeout(_remaining(deadline))
@@ -198,6 +227,40 @@ def request_metrics(settings: EmbeddingSettings, *, timeout: float = 1.0) -> str
     path = "/metrics?" + urlencode({"model": settings.model, "autoload": "false"})
     return _request(settings, "GET", path, None, time.monotonic() + min(1, timeout), _MAX_OBSERVATION,
                     response_type=str)
+
+
+def resident_pressure(settings: EmbeddingSettings, deadline: float) -> tuple[int, int]:
+    """Read native processing and deferred counts between generation checks."""
+    if settings.worker_pid is None or settings.parallel is None:
+        raise ValueError("未知嵌入模型进程或容量")
+    _remaining(deadline)
+    check_generation(settings)
+    try:
+        listeners = psutil.Process(settings.worker_pid).net_connections("tcp4")
+    except psutil.Error as exc:
+        raise ConnectionError("无法确认嵌入模型端口") from exc
+    if not any(conn.status == psutil.CONN_LISTEN and conn.laddr == ("127.0.0.1", settings.worker_port)
+               for conn in listeners):
+        raise ValueError("无法确认嵌入模型端口")
+    metrics = request_metrics(settings, timeout=_remaining(deadline))
+    counts = {}
+    names = ("llamacpp:requests_processing", "llamacpp:requests_deferred")
+    for line in metrics.splitlines():
+        fields = line.split()
+        if not fields or fields[0] not in names:
+            continue
+        if (len(fields) != 2 or fields[0] in counts or not re.fullmatch(r"[0-9]{1,10}(?:\.0+)?", fields[1])):
+            raise ValueError("嵌入模型负载指标无效")
+        counts[fields[0]] = int(fields[1].partition(".")[0])
+    if len(counts) != 2 or counts[names[0]] > settings.parallel:
+        raise ValueError("嵌入模型负载指标不完整或超出容量")
+    check_generation(settings)
+    _remaining(deadline)
+    return counts[names[0]], counts[names[1]]
+
+
+def resident_busy(settings: EmbeddingSettings, deadline: float) -> bool:
+    return any(resident_pressure(settings, deadline))
 
 
 def router_request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None = None,

@@ -383,6 +383,7 @@ test('analysis concurrency is optional, localized and read-only even before sett
     context_exceeded: 'exceeds the model context', context_wait: 'reserving space for chat',
     automatic: 'automatically', failure_backoff: 'model failure', foreground_pressure: 'foreground demand',
     waiting_idle: 'idle period', release_slow: 'Reducing batch size', device_changed: 'changed GPU',
+    foreground_suspended: 'foreground queue clears', joint_capacity: 'resources available to both models',
   })) {
     const fields = {calibration: 'ready', parallelReasonCode, parallelReason: '旧版提示'};
     const translated = schedule(fields);
@@ -417,6 +418,24 @@ test('analysis concurrency is optional, localized and read-only even before sett
   assert.match(englishIndex, /Indexing concurrency.*Foreground demand.*2.*Last batch inputs.*5.*reserving space for search/s);
   assert.doesNotMatch(englishIndex, /Analysis concurrency/);
   assert.doesNotMatch(schedule({}, 'en', true, 'ready', true, {...index, hybridStatus: 'disabled'}), /Indexing concurrency/);
+  const joint = (mode: string, reason: string, language = 'en', hybridStatus = 'building') =>
+    schedule({}, language, true, 'ready', true, {hybridStatus, jointProgress: {mode, vision: 2, embedding: 0, reason}});
+  assert.match(joint('rotation', 'resource'), /Model scheduling.*Alternating.*Reserved for analysis.*2.*Reserved for indexing.*0.*Insufficient shared resources/s);
+  assert.match(joint('rotation', 'sampling', 'zh'), /双模型调度.*轮转.*主模型后台获配.*2.*嵌入模型后台获配.*0.*等待稳定采样/s);
+  assert.match(joint('solo', 'exclusive'), /Single model.*Exclusive operation in progress/s);
+  const held = joint('blocked', 'unreleased', 'zh');
+  assert.match(held, /双模型调度.*两个模型均暂停新发后台任务.*等待核实槽位释放/s);
+  assert.doesNotMatch(held, /轮转|主模型后台获配|嵌入模型后台获配/);
+  for (const held of [joint('blocked', 'unreleased'), joint('blocked', ''), joint('rotation', 'unreleased')]) {
+    assert.match(held, /New background tasks paused for both models.*until slot release is verified/s);
+    assert.doesNotMatch(held, /Alternating|Reserved for analysis|Reserved for indexing/);
+  }
+  for (const [mode, width, label] of [['solo', 0, 'Idle'], ['shared', 1, 'Concurrent']] as const) {
+    assert.ok(schedule({}, 'en', true, 'ready', true, {hybridStatus: 'building',
+      jointProgress: {mode, vision: width, embedding: width}}).includes(label));
+  }
+  assert.doesNotMatch(joint('shared', '', 'en', 'disabled'), /Model scheduling/);
+  assert.doesNotMatch(joint('unknown', 'sampling'), /Model scheduling/);
   for (const [parallelReasonCode, phrase] of [['telemetry_stale', 'fresh resource sample'], ['identity_lost', 'device changed']]) {
     const stalled = schedule({}, 'en', true, 'ready', true, { ...index,
       embeddingProgress: {parallelTarget: 0, parallelReasonCode} });

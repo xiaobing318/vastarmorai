@@ -68,10 +68,7 @@ def test_paired_console_samples_pin_task_and_exclude_warmups(extra, command, run
     assert crawl["taskId"] == "task" and crawl["phases"] == ["pages"]
     assert crawl["start"]["done"] == 1 and crawl["end"]["done"] == 21
     assert idle["supervisorSamplePeakRssBytes"] == crawl["supervisorSamplePeakRssBytes"] == 900
-    if extra == 300:
-        assert result == {"passed": "crawl"}
-    else:
-        assert result["failed"] == "latency" and "300 ms" in result["error"]
+    assert result == {"passed": "crawl"}
 
 
 @pytest.mark.parametrize("bad", [
@@ -433,31 +430,43 @@ def _pressure_trace(active, start, *, duration=10_000_000_000):
 
 
 def _handoffs(events):
-    return sorted(e._replace(kind="outbound", stamp=e.stamp + 1) if e.kind == "dispatch"
-                  else e._replace(kind="delivered", stamp=e.stamp + 10)
-                  for e in events if e.kind in ("dispatch", "complete"))
+    rows = []
+    for event in events:
+        if event.kind == "dispatch":
+            for delay, kind in enumerate(("authorized", "submitted", "outbound"), 1):
+                rows.append(event._replace(kind=kind, stamp=event.stamp + delay))
+        elif event.kind == "complete":
+            rows.append(event._replace(kind="delivered", stamp=event.stamp + 10))
+    return sorted(rows)
 
 
 def test_outbound_and_delivery_are_separate_from_default_stream_events(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
     (run / "supervisor.log.1").write_text(
-        "materials-vision dispatch monotonic_ns=2 purpose=understand wave=1 request=2 slot=7\n"
-        "materials-vision outbound model=model purpose=understand reasoning=low monotonic_ns=3 "
+        "materials-vision selection monotonic_ns=0 purpose=understand candidates=4\n"
+        "materials-vision dispatch monotonic_ns=1 purpose=understand wave=1 request=2 slot=7\n"
+        "materials-vision authorized monotonic_ns=2 purpose=understand wave=1 request=2 slot=7\n"
+        "materials-vision submitted monotonic_ns=3 purpose=understand wave=1 request=2 slot=7\n"
+        "materials-vision outbound model=model purpose=understand reasoning=low monotonic_ns=4 "
         "wave=1 request=2 slot=7 field=present stage=understand generation=1 input=private\n")
     (run / "supervisor.log").write_text(
         "materials-vision complete monotonic_ns=6 purpose=understand wave=1 request=2 slot=7\n"
+        "materials-vision returned monotonic_ns=8 purpose=understand wave=1 request=2 slot=7\n"
         "materials-vision delivered monotonic_ns=7 purpose=understand wave=1 request=2 slot=7\n")
     assert [e.kind for e in latency._vision_events(tmp_path, "run")] == ["dispatch", "complete"]
     assert latency._vision_handoffs(tmp_path, "run") == [
-        latency._VisionEvent(3, "outbound", "understand", 1, 2, 7),
+        latency._VisionEvent(2, "authorized", "understand", 1, 2, 7),
+        latency._VisionEvent(3, "submitted", "understand", 1, 2, 7),
+        latency._VisionEvent(4, "outbound", "understand", 1, 2, 7),
         latency._VisionEvent(7, "delivered", "understand", 1, 2, 7)]
     assert latency._vision_handoffs(tmp_path, "wrong") == []
 
 
 def _foreground(start, count):
-    return [dict(startNs=start + 30_000_000 + i, endNs=start + 90_000_000 + i, demand=i,
-                 mainForwardNs=start + 31_000_000 + i, firstTokenNs=start + 84_000_000,
+    tail = max(0, count - 8) * 7_500_000
+    return [dict(startNs=start + 30_000_000 + i, endNs=start + 90_000_000 + tail + i, demand=i,
+                 mainForwardNs=start + 31_000_000 + i, firstTokenNs=start + 84_000_000 + tail,
                  mainPinned=i <= 2, mainNativeQueue=i > 2, gatewayWaitMs=1)
             for i in range(1, count + 1)]
 
@@ -472,15 +481,16 @@ def _native(start, count, *, worker=21):
     ]
 
 
-@pytest.mark.parametrize("foreground,limit,extra", [(1, 6, 25), (2, 6, 25), (3, 3, 25), (6, 0, 300),
-                                                   (6, 0, 301), (None, 0, 25)])
+@pytest.mark.parametrize("foreground,limit,extra", [(1, 6, 25), (2, 6, 25), (3, 5, 25), (6, 2, 300),
+                                                   (7, 1, 301), (None, 0, 449)])
 def test_shared_worker_runs_paired_twenty_round_trials(runtime, tmp_path, monkeypatch, foreground, limit, extra):
     from tests import knowledge_live, slot_live
 
     idle = dict(active=0, unreleased=0)
     progress, events, calls, native = idle, [], [], []
     start = latency.time.monotonic_ns() + 60_000_000_000
-    monkeypatch.setattr(knowledge_live, "_model", lambda *a, **kw: {"workerPid": 21, "slots": 8})
+    monkeypatch.setattr(knowledge_live, "_model", lambda *a, **kw: {
+        "workerPid": 21, "workerStarted": 12.5, "workerPort": 19000, "slots": 8})
     monkeypatch.setattr(latency.processes, "identity", lambda pid: {"pid": pid, "createTime": 12.5})
     monkeypatch.setattr(slot_live, "native_intervals", lambda *_: native)
     monkeypatch.setattr(slot_live, "_clock_offset", lambda: 0)
@@ -501,27 +511,20 @@ def test_shared_worker_runs_paired_twenty_round_trials(runtime, tmp_path, monkey
 
     def burst(chat, model, observation, seen, logs, run, count):
         nonlocal progress
-        assert count == (foreground or 6)
+        assert count == (foreground or 8)
         calls.append(count)
         observation["firstTokenMs"] = 100 if len(calls) <= 20 else 100 + extra
         now = start + len(calls) * 15_000_000_000
         if len(calls) > 20:
             events[:] = _pressure_trace(progress, now)
-            native[:] = _native(now, count)
+            native[:] = _native(now, count, worker=runtime["processes"]["llama"]["pid"])
             progress = dict(progress, requests=[])
         return _foreground(now, count)
 
     monkeypatch.setattr(latency, "_burst", burst)
     monkeypatch.setattr(latency, "_next_wave", wave)
-    def run_probe():
-        return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 6,
-                                       foreground=foreground, purpose="understand")
-
-    if extra > 300:
-        with pytest.raises(AssertionError, match="首字 P95"):
-            run_probe()
-        return
-    report = run_probe()
+    report = latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 6,
+                                     foreground=foreground, purpose="understand")
     if foreground is None:
         from tests.vision_calibrate import Calibration
         Calibration(None).record(6, False, report)
@@ -530,7 +533,7 @@ def test_shared_worker_runs_paired_twenty_round_trials(runtime, tmp_path, monkey
     assert report["workerStarted"] == 12.5 and report["generation"] == 3
     assert report["retained"] == report["completed"] == [6] * 20
     assert report["backgroundLimit"] == [limit] * 20
-    assert report["queued"] == [max(0, (foreground or 6) - 2)] * 20
+    assert report["queued"] == [max(0, (foreground or 8) - 2)] * 20
     assert all(s["retained"] == 6 and s["excessDispatches"] == 0 for s in report["samples"])
 
 
@@ -598,15 +601,8 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "status", observe)
 
-    def run_probe():
-        return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill,
-                                       purpose=purpose, model="Qwen4-35B-A3B")
-
-    if not prefill and extra > 300:
-        with pytest.raises(AssertionError, match="前台并发验收"):
-            run_probe()
-        return
-    result = run_probe()
+    result = latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill,
+                                     purpose=purpose, model="Qwen4-35B-A3B")
     if purpose:
         with pytest.raises(ValueError):
             Calibration(None).record(2, prefill, result)
@@ -629,7 +625,7 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
     if prefill:
         assert not result["baseline"] and "incrementP95" not in result
     else:
-        assert len(result["baseline"]) == 20 and result["incrementP95"] == 300
+        assert len(result["baseline"]) == 20 and result["incrementP95"] == extra
 
 
 def _early_trials(monkeypatch, tmp_path, deltas, *, total=5_000_000_000, fault=""):
@@ -922,7 +918,7 @@ def test_private_lane_bindings_are_never_written_even_during_failure(capsys):
     assert row["lanes"][0]["reasoningStage"] == "understand" and row["lanes"][1]["generation"] == 8
 
 
-@pytest.mark.parametrize("foreground,limit", [(2, 6), (3, 3), (5, 3), (6, 0)])
+@pytest.mark.parametrize("foreground,limit", [(2, 6), (3, 5), (5, 3), (6, 2), (7, 1), (8, 0), (16, 0)])
 @pytest.mark.parametrize("mode", [False, True, "early"])
 def test_shared_wave_finishes_without_cancellation(monkeypatch, foreground, limit, mode):
     from tests import slot_live
@@ -945,20 +941,28 @@ def test_shared_wave_finishes_without_cancellation(monkeypatch, foreground, limi
 
     def measure():
         return latency._pressure_release(None, None, "run", active, traces, 0,
-                                         prefill=mode, slots=8, worker=21, offset=0)
+                                         prefill=mode, slots=8, router_pid=21, worker_port=19000, offset=0)
 
     result = measure()
     assert result["retained"] == result["completed"] == 6 and result["backgroundLimit"] == limit
     assert result["queued"] == foreground - 2 and result["excessDispatches"] == 0
     assert result["completedNs"] > 5_000_000_000 and "releasedNs" not in result
     assert all(r["retained"] and r["completedNs"] > result["enteredNs"] for r in result["lanes"])
-    assert result["nativeAdmissionLowerMs"] < result["nativeAdmissionMs"] < 40
-    assert [t["limit"] for t in result["tiers"]] == [6, 3, 0][:1 if foreground == 2 else 2 if foreground < 6 else 3]
+    expected = 2 + sum(15 * (i // 2) for i in range(foreground)) / foreground
+    assert result["nativeAdmissionLowerMs"] < expected <= result["nativeAdmissionMs"]
+    assert [t["limit"] for t in result["tiers"]] == list(range(6, limit - 1, -1))
     assert not any("cancelNs" in lane for lane in result["lanes"])
     events.append(events[-1]._replace(kind="cancel"))
     with pytest.raises(AssertionError, match="被取消"):
         measure()
     events.pop()
+    if foreground > 2:
+        traces[0].update(mainPinned=False, mainNativeQueue=True)
+        traces[-1].update(mainPinned=True, mainNativeQueue=False)
+        with pytest.raises(AssertionError, match="优先使用"):
+            measure()
+        traces[0].update(mainPinned=True, mainNativeQueue=False)
+        traces[-1].update(mainPinned=False, mainNativeQueue=True)
     traces[-1]["mainNativeQueue"] = not traces[-1]["mainNativeQueue"]
     with pytest.raises(AssertionError, match="排队"):
         measure()
@@ -966,16 +970,185 @@ def test_shared_wave_finishes_without_cancellation(monkeypatch, foreground, limi
 
 def test_background_replenishment_cannot_exceed_live_demand_limit():
     traces = _foreground(0, 6)
-    events = [latency._VisionEvent(100 + i, "outbound", "understand", 1, i, i) for i in range(6)]
+    events = [latency._VisionEvent(100 + i, "authorized", "understand", 1, i, i) for i in range(6)]
     for i in (3, 6):
-        other = latency._VisionEvent(traces[i - 1]["startNs"], "outbound", "understand", 2, 8, 0)
+        other = latency._VisionEvent(traces[i - 1]["startNs"], "authorized", "understand", 2, 8, 0)
         reservation = other._replace(kind="dispatch", stamp=traces[0]["startNs"] - 1)
         latency._dispatch_limits([*events, reservation, other._replace(kind="dispatch")], traces, 8)
         with pytest.raises(AssertionError, match="超额"):
             latency._dispatch_limits([*events, reservation, other], traces, 8)
-    # A new grant within the middle tier's limit may be submitted.
-    done = [e._replace(kind="complete", stamp=e.stamp + 100) for e in events[:4]]
+    # Three active requests allow a fifth lane only when none are waiting.
+    done = [e._replace(kind="complete", stamp=e.stamp + 100) for e in events[:2]]
+    with pytest.raises(AssertionError, match="排队"):
+        latency._dispatch_limits([*events, *done, other], traces[:3], 8)
+    traces[2].update(mainNativeQueue=False, mainPinned=True)
     latency._dispatch_limits([*events, *done, other], traces[:3], 8)
+    with pytest.raises(AssertionError, match="超额"):
+        latency._dispatch_limits([*events, done[0], other], traces[:3], 8)
+
+
+def test_prior_grant_racing_pressure_cannot_be_reused():
+    traces = _foreground(0, 8)
+    grant = latency._VisionEvent(100, "authorized", "understand", 1, 1, 7)
+    sent = grant._replace(stamp=traces[-1]["mainForwardNs"] + 1, kind="outbound")
+    assert latency._dispatch_limits([grant, sent], traces, 8) == [
+        dict(wave=1, slot=7, authorizedNs=grant.stamp, outboundNs=sent.stamp)]
+    for timeline in ([sent], [grant, sent, sent], [grant, grant]):
+        with pytest.raises(AssertionError, match="授权"):
+            latency._dispatch_limits(timeline, traces, 8)
+
+
+def test_queued_foreground_cannot_claim_a_different_background_wave(monkeypatch):
+    requests = [dict(slot=7 - i, request=i + 1, purpose="understand", accepted=True, streaming=True)
+                for i in range(6)]
+    active = dict(wave=20, width=6, requests=requests)
+    events = list(_pressure_trace(active, 0))
+    handoffs = _handoffs(events) + [latency._VisionEvent(35_000_000, "outbound", "understand", 21, 10, 7)]
+    monkeypatch.setattr(latency, "status", lambda _: {"visionProgress": dict(unreleased=0)})
+    monkeypatch.setattr(latency, "_vision_events", lambda *_: events)
+    monkeypatch.setattr(latency, "_vision_handoffs", lambda *_: handoffs)
+    with pytest.raises(AssertionError, match="其他后台波次"):
+        latency._pressure_release(None, None, "run", active, _foreground(0, 6), 0, prefill=False, slots=8,
+                                  router_pid=21, worker_port=19000, offset=0)
+
+
+@pytest.mark.parametrize("fault", ["", "late-request", "late-wire", "missing", "duplicate", "wrong-slot", "order"])
+def test_recovered_budget_requires_timely_wire_and_exact_lane_causality(monkeypatch, fault):
+    ended = 2_000_000_000
+    cutoff = ended + 5_000_000_000
+    request = cutoff + 1 if fault == "late-request" else cutoff - 5
+    outbound = cutoff if fault == "late-wire" else request + 4
+    lane = dict(request=request, slot=7, purpose="understand", submitted=True, accepted=True,
+                acceptedNs=outbound if fault == "order" else cutoff + 10)
+    dispatch = latency._VisionEvent(request + 1, "dispatch", "understand", 3, request, 7)
+    handoffs = _handoffs([dispatch])
+    handoffs[-1] = handoffs[-1]._replace(stamp=outbound)
+    if fault == "missing":
+        handoffs.pop(0)
+    elif fault == "duplicate":
+        handoffs.insert(0, handoffs[0])
+    elif fault == "wrong-slot":
+        handoffs[1] = handoffs[1]._replace(slot=6)
+    clock = iter([ended + 1000, cutoff + 100])
+    responses = iter([[], [lane]])
+
+    def status(_):
+        p = dict(wave=3, parallelBudget=6, parallelForeground=0, parallelForegroundWaiting=0, requests=next(responses))
+        return dict(visionStatus="processing", visionProgress=p)
+
+    monkeypatch.setattr(latency, "status", status)
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: 0, monotonic_ns=lambda: next(clock),
+                                                        sleep=lambda _: None))
+    monkeypatch.setattr(latency, "_vision_events", lambda *_: [dispatch])
+    monkeypatch.setattr(latency, "_vision_handoffs", lambda *_: handoffs)
+    row = {"runId": "run"}
+    if fault:
+        with pytest.raises(AssertionError, match="完整空闲周期|缺少唯一|时序无效"):
+            latency._observe_recovery(None, row, ended, 5, 10, None)
+    else:
+        latency._observe_recovery(None, row, ended, 5, 10, None)
+        recovery = row["recovery"]
+        assert recovery["beforeIdle"] and recovery["budgetObservedNs"] < request
+        assert recovery["authorizedNs"] <= recovery["submittedNs"] < recovery["outboundNs"] == cutoff - 1
+        assert recovery["observedNs"] > recovery["acceptedNs"] > cutoff
+
+
+@pytest.mark.parametrize("case", [
+    "live", "short", "too-early", "old-wave", "missing-grant", "duplicate", "foreign", "no-native",
+    "no-service", "unconfirmed", "cancelled", "missing-delivery", "no-budget", "duplicate-signal", "late-live",
+    "late-send", "only-late",
+])
+def test_recovery_during_last_pinned_chat_requires_unambiguous_new_work(tmp_path, monkeypatch, case):
+    from tests import slot_live
+
+    traces = _foreground(0, 6)
+    clear = traces[-1]["endNs"]
+    ended = traces[1]["endNs"] = clear + 37_000_000_000
+    wave = 1 if case == "old-wave" else 2
+    request = clear if case == "too-early" else clear + 1
+    accepted = 0 if case == "unconfirmed" else request + 6
+    task = -1 if case == "no-native" else 25
+    worker = 10 if case == "foreign" else 9
+    root = tmp_path / "run"
+    root.mkdir()
+    key = f"wave={wave} request={request} slot=7"
+
+    def event(kind, delta):
+        return f"materials-vision {kind} monotonic_ns={request + delta} purpose=understand {key}"
+
+    events = [event("dispatch", 1)]
+    if case != "missing-grant":
+        events.append(event("authorized", 2))
+    if case == "duplicate":
+        events.append(event("authorized", 2))
+    events.extend([event("submitted", 3), "materials-vision outbound model=test purpose=understand "
+                  f"reasoning=low monotonic_ns={request + 4} {key}"])
+    if case != "no-service":
+        events.append(event("streaming", 5))
+    if case == "duplicate-signal":
+        events.append(event("streaming", 6))
+    if case == "cancelled":
+        events.append(event("cancel", 6))
+    if case != "live":
+        events.append(event("complete", 7) + f" elapsedMs=1 channel=text acceptedNs={accepted} pressureNs=0 "
+                      f"authorizedNs={request + 2} submittedNs={request + 3} nativeTask={task} "
+                      f"workerPid=23 workerStarted={worker}.5")
+        if case != "missing-delivery":
+            events.append(event("delivered", 8))
+    (root / "supervisor.log").write_text("\n".join(events))
+    lane = dict(slot=7, request=request, purpose="understand", submitted=True, accepted=True, acceptedNs=accepted)
+    progress = dict(wave=wave, parallelBudget=6, parallelForeground=int(case == "no-budget"),
+                    parallelForegroundWaiting=0, requests=[lane] if case == "live" else [])
+    clock = iter([ended + 1000, ended + 5_000_000_000])
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: 0, monotonic_ns=lambda: next(clock),
+                                                        sleep=lambda _: None))
+    def current(_):
+        if case in ("late-live", "late-send", "only-late"):
+            if progress["requests"]:
+                later = ended + 5_000_000_000 - (0 if case == "late-live" else 4)
+                progress.update(wave=4, requests=[dict(lane, request=later,
+                                                        acceptedNs=ended + 5_000_000_100)])
+                newer = [e.replace(key, f"wave=4 request={later} slot=7").replace(
+                    f"monotonic_ns={request + i}", f"monotonic_ns={later + i}") for i, e in enumerate(events[:4], 1)]
+                (root / "supervisor.log").write_text("\n".join(([] if case == "only-late" else events) + newer))
+            else:
+                progress.update(wave=3, requests=[dict(lane, request=ended + 10, accepted=False)])
+        return dict(visionStatus="processing", visionProgress=progress)
+
+    if case in ("late-live", "late-send", "only-late"):
+        # First check observes only a pending lane. The next poll finds a
+        # new, late request, while the earlier short wave has been delivered.
+        clock = iter([ended + 1000, ended + 5_000_001_000])
+        (root / "supervisor.log").write_text("\n".join(events[:-1]))
+    monkeypatch.setattr(latency, "status", current)
+    row = dict(runId="run", workerPid=23, workerStarted=9.5, wave=1, completed=6, retained=6, queued=4,
+               foregroundRequests=traces, busy=list(range(8)),
+               suspended=dict(wave=1, observedNs=40_000_000, budget=0, foreground=6, waiting=0, nativeQueued=4))
+    if case in ("live", "short", "late-live", "late-send"):
+        latency._observe_recovery(None, row, ended, 5, 10, tmp_path)
+        assert row["queueClearedNs"] == clear < row["recovery"]["request"] < ended
+        assert row["recovery"]["budgetObservedNs"] > ended
+        assert ("deliveredNs" in row["recovery"]) == (case != "live")
+        slot_live._check_refill(row, 6)
+    else:
+        with pytest.raises((AssertionError, TimeoutError), match="恢复|完整空闲周期"):
+            latency._observe_recovery(None, row, ended, 5, 10, tmp_path)
+        assert row["recoverySamples"][-1]["lastNs"] > ended
+        if case != "no-budget":
+            assert row["budgetObservedNs"] > ended and "recoveryEvents" in row
+        else:
+            assert "budgetObservedNs" not in row and row["recoveryEvents"][-1][0] == "delivered"
+
+
+def test_recovery_observations_preserve_only_recent_transitions_without_inputs():
+    row = {}
+    for i in range(20):
+        p = dict(wave=i, parallelBudget=6, parallelForeground=1, parallelForegroundWaiting=0,
+                 requests=[dict(request=i, slot=7, input="secret", submitted=True, acceptedNs=i + 1)])
+        latency._record_recovery(row, p, i * 10)
+        latency._record_recovery(row, p, i * 10 + 1)
+    assert len(row["recoverySamples"]) == 8 and "secret" not in json.dumps(row)
+    assert row["recoverySamples"][-1]["lastNs"] == 191 and row["recoverySamples"][0]["firstNs"] == 120
 
 
 def test_early_queue_requires_delivery_and_unique_native_proof_without_live_confirmation(monkeypatch):
@@ -1007,7 +1180,8 @@ def test_early_queue_requires_delivery_and_unique_native_proof_without_live_conf
 
     def measure(timeout=2):
         return latency._pressure_release(None, None, "run", active, traces, 0, prefill="early", slots=8,
-                                         worker=21, offset=0, deadline=latency.time.monotonic() + timeout)
+                                         router_pid=21, worker_port=19000, offset=0,
+                                         deadline=latency.time.monotonic() + timeout)
 
     result = measure()
     last = result["lanes"][-1]
@@ -1052,7 +1226,7 @@ def test_native_wait_rejects_missing_or_foreign_tasks(monkeypatch):
     traces = _foreground(0, 6)
 
     def measure():
-        return latency._admission(None, "run", 21, 0, lanes, traces)
+        return latency._admission(None, "run", 21, 19000, 0, lanes, traces)
 
     assert len(measure()["nativeForeground"]) == 6
     traces[-1]["mainForwardNs"] = 48_000_000
@@ -1118,28 +1292,171 @@ def test_managed_index_continues_during_chat_when_no_semantic_pressure(tmp_path,
         latency._check_trace(tmp_path, ["a"], **arguments)
 
 
+@pytest.mark.parametrize("fault", ["", "late", "upstream", "retry", "status", "truncated", "changed", "early",
+                                   "sse", "empty", "clock"])
+def test_foreground_overflow_requires_gateway_refusal_inside_sixteen_requests(runtime, tmp_path, monkeypatch, fault):
+    from threading import Event, Lock
+    from tests import slot_live
+    from vastarmorai_service_manager import analytics_sampler
+
+    gateway = "http://127.0.0.1:30001"
+    runtime["endpoints"] = dict(gateway=gateway, llama="http://127.0.0.1:30000")
+    rejected, lock, starts = Event(), Lock(), []
+    handed = None
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            assert rejected.wait(3)
+            if fault == "sse":
+                yield b'data: {"error":"upstream","choices":[]}\n\n'
+            content = b" " if fault == "empty" else b"approved"
+            yield b'data: {"choices":[{"delta":{"content":"' + content + b'"}}]}\n\n'
+            reason = b"length" if fault == "truncated" else b"stop"
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"' + reason + b'"}]}\n\ndata: [DONE]\n\n'
+
+    def handler(request):
+        nonlocal handed
+        assert request.headers["Authorization"] == "Bearer hidden"
+        if request.url.path == "/models":
+            return httpx.Response(200, json={})
+        if request.url.path in ("/slots", "/metrics"):
+            assert dict(request.url.params) == {"autoload": "false", "model": "sample"}
+            if request.url.path == "/metrics":
+                n = len(starts)
+                return httpx.Response(200, text=f"llamacpp:requests_processing {min(n, 8)}\n"
+                                                f"llamacpp:requests_deferred {max(0, n - 8)}\n")
+            return httpx.Response(200, json=[dict(id=i, id_task=i, is_processing=bool(starts)) for i in range(8)])
+        assert request.url.path == "/v1/chat/completions"
+        if json.loads(request.content)["max_tokens"] == 1:
+            assert len(starts) == 16
+            handed = latency.time.monotonic_ns()
+            rejected.set()
+            return httpx.Response(503 if fault == "status" else 429,
+                                  headers={"retry-after": "2" if fault == "retry" else "1"},
+                                  json={"error": "busy" if fault == "upstream" else "model_concurrency_limit"})
+        with lock:
+            starts.append(latency.time.monotonic_ns())
+            number = len(starts)
+        if number > 8:
+            # The native queue can withhold even the HTTP response headers.
+            assert rejected.wait(3)
+        return httpx.Response(200, stream=Stream(), headers={"x-request-id": str(number)})
+
+    def entries(*_a, **_kw):
+        end = max(starts) + 1 if fault == "late" else 2**63
+        return {str(i): (t, end, i, t, t, False, False) for i, t in enumerate(starts, 1)}
+
+    def intervals(*_):
+        later = 9 if fault == "early" else 10
+        finish = max(starts) - 1_000_000_000 if fault == "clock" else handed
+        return [dict(pid=20, port=30010, slot=i % 8, task=99 if fault == "changed" and i == 0 else i,
+                     start=0 if i < 8 else later, end=10 if i < 8 else 20,
+                     startNs=max(starts) if i < 8 else handed, endNs=finish if i < 8 else handed + 1)
+                for i in range(16)]
+
+    monkeypatch.setattr(latency.processes, "listener_ownership", lambda *_a, **_kw: "owned")
+    monkeypatch.setattr(analytics_sampler, "loaded_workers", lambda *_: {"sample": (30010, 123, 5.0)})
+    monkeypatch.setattr(slot_live, "_clock_offset", lambda: 0)
+    monkeypatch.setattr(slot_live, "native_intervals", intervals)
+    monkeypatch.setattr(latency, "_entries", entries)
+    monkeypatch.setattr(latency, "httpx", SimpleNamespace(
+        Client=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw)))
+    if fault:
+        with pytest.raises(AssertionError, match="同时在途|受控拒绝|正常结束|交接不符|流报告错误|No visible") as error:
+            latency.foreground_overflow(gateway, runtime, tmp_path, model="sample", key="hidden")
+        evidence = error.value.foreground_evidence
+        assert len(evidence["streamSamples"]) == 16
+        assert all(word not in json.dumps(evidence) for word in ("hidden", "approved"))
+    else:
+        result = latency.foreground_overflow(gateway, runtime, tmp_path, model="sample", key="hidden")
+        assert result["overflowStatus"] == 429 and len(result["foregroundRequests"]) == 16
+        assert result["nativeQueueSample"]["processing"] == result["nativeQueueSample"]["queued"] == 8
+        assert len(result["nativeForeground"]) == 16
+        assert sorted(t["sampleIndex"] for t in result["foregroundRequests"]) == list(range(16))
+        for t in result["foregroundRequests"]:
+            sample = result["streamSamples"][t["sampleIndex"]]
+            assert sample["firstTokenNs"] == t["firstTokenNs"] and sample["sawDone"] and t["normalFinish"]
+        assert result["overflowNs"][0] > max(starts)
+        assert all(word not in json.dumps(result) for word in ("hidden", "approved"))
+
+
+@pytest.mark.parametrize("deferred", ["13", "14.5", "14\nllamacpp:requests_deferred 14", "inf", ""])
+def test_native_queue_requires_complete_unambiguous_counts(deferred):
+    finished = False
+
+    def handler(request):
+        nonlocal finished
+        assert request.url.path == "/metrics"
+        finished = True
+        return httpx.Response(200, text=f"llamacpp:requests_processing 8\nllamacpp:requests_deferred {deferred}\n")
+
+    burst = SimpleNamespace(done=lambda: finished, result=lambda: None)
+    row = {}
+    with httpx.Client(base_url="http://127.0.0.1", transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(AssertionError, match="14 个原生排队"):
+            latency._native_queue(client, "sample", row, burst, {(i, i) for i in range(6)}, 16,
+                                  latency.time.monotonic() + 2)
+    assert len(row["queueProbes"]) == 1 and "nativeQueueSample" not in row
+
+
 @pytest.mark.parametrize("replace", [False, True])
-def test_mixed_chat_matches_native_ids_inside_both_foreground_lifetimes(runtime, tmp_path, monkeypatch, replace):
+@pytest.mark.parametrize("foreground,early", [(2, False), (6, False), (6, True), (8, False), (16, False)])
+def test_mixed_chat_matches_native_ids_inside_foreground_lifetimes(runtime, tmp_path, monkeypatch, replace,
+                                                                  foreground, early):
     from threading import Event
+    from tests import materials_installed, slot_live
     from vastarmorai_service_manager import analytics_sampler
 
     runtime["endpoints"] = {"llama": "http://127.0.0.1:30000", "gateway": "http://127.0.0.1:30001"}
     active = dict(_active(1, mixed=False), purpose="understand")
     active.update(width=6, active=6, requests=[dict(active["requests"][0], request=i + 1, slot=7 - i)
                                                for i in range(6)])
-    monkeypatch.setattr(latency, "status", lambda _: dict(visionStatus="processing", visionProgress=active))
+    start, seen, observed = Event(), Event(), Event()
+    ended = None
+    delay = -100 if early else 1
+
+    def status(_):
+        if ended is not None:
+            p = dict(wave=2, requests=[dict(request=ended + delay, slot=7, purpose="understand",
+                                             submitted=True, accepted=True, acceptedNs=ended + delay + 5)],
+                     parallelForeground=0, parallelForegroundWaiting=0, parallelBudget=6)
+        elif start.is_set():
+            p = dict(active, parallelReasonCode="foreground_suspended", parallelForeground=6,
+                     parallelBudget=0, parallelForegroundWaiting=0)
+            observed.set()
+        else:
+            p = active
+        return dict(visionStatus="processing", visionProgress=p)
+
+    monkeypatch.setattr(materials_installed, "sync_settings", lambda _: {"settings": {"idleSeconds": 5}})
+    monkeypatch.setattr(latency, "_vision_events", lambda *_: [
+        latency._VisionEvent(ended + delay + 1, "dispatch", "understand", 2, ended + delay, 7)])
+    monkeypatch.setattr(latency, "_vision_handoffs", lambda *_: _handoffs(latency._vision_events()))
+    monkeypatch.setattr(latency, "status", status)
     monkeypatch.setattr(latency.processes, "listener_ownership", lambda *_a, **_kw: "owned")
     monkeypatch.setattr(analytics_sampler, "loaded_workers", lambda *_: {"sample": (30010, 123, 5.0)})
-    start, seen = Event(), Event()
 
     def burst(*_a, **_kw):
+        nonlocal ended
         start.set()
         assert seen.wait(2)
-        return [dict(startNs=1, mainForwardNs=2, endNs=2**63, demand=i) for i in (1, 2)]
+        assert _a[-1] == foreground
+        if foreground == 6:
+            assert _kw["sustain"] and observed.wait(2)
+            latency.time.sleep(.01)
+            ended = latency.time.monotonic_ns()
+            return [dict(t, endNs=ended - 200 if early and t["mainNativeQueue"] else ended)
+                    for t in _foreground(0, 6)]
+        return [dict(startNs=1, mainForwardNs=2, endNs=2**63, demand=i) for i in range(1, foreground + 1)]
 
     def response(request):
         if request.url.path == "/models":
             return httpx.Response(200, json={})
+        if request.url.path == "/metrics":
+            assert foreground in (8, 16)
+            assert start.wait(2)
+            return httpx.Response(200, text=f"llamacpp:requests_processing 8\n"
+                                            f"llamacpp:requests_deferred {foreground - 2}\n")
         assert request.url.path == "/slots"
         if start.is_set():
             seen.set()
@@ -1150,12 +1467,143 @@ def test_mixed_chat_matches_native_ids_inside_both_foreground_lifetimes(runtime,
     monkeypatch.setattr(latency, "httpx", SimpleNamespace(
         Client=lambda **kw: httpx.Client(transport=httpx.MockTransport(response), **kw)))
     monkeypatch.setattr(latency, "_burst", burst)
-    monkeypatch.setattr(latency, "_pressure_release", lambda *_a, **_kw: dict(retained=6))
+
+    def release(*_a, **kw):
+        assert (kw["router_pid"], kw["worker_port"]) == (20, 30010)
+        return dict(wave=1, retained=6, completed=6, queued=foreground - 2, offsetNs=0,
+                    nativeBackground=[dict(slot=i, task=10 + i, start=0, end=100, startNs=0, endNs=2**63)
+                                      for i in range(2, 8)],
+                    nativeForeground=[dict(slot=i % 2, task=10 + i if i < 2 else 20 + i,
+                                           start=1 + i // 2, end=2 + i // 2, startNs=1, endNs=2**63)
+                                      for i in range(foreground)])
+
+    monkeypatch.setattr(latency, "_pressure_release", release)
     args = None, runtime["endpoints"]["gateway"], runtime, tmp_path
     if replace:
         with pytest.raises(ValueError, match="原保留槽"):
-            latency.mixed_chat(*args, model="sample")
+            latency.mixed_chat(*args, model="sample", foreground=foreground)
     else:
-        result = latency.mixed_chat(*args, model="sample")
+        result = latency.mixed_chat(*args, model="sample", foreground=foreground)
+        slot_live._check_refill(result, foreground)
+        assert len(result["foregroundRequests"]) == foreground
+        assert (result["workerPort"], result["workerPid"], result["workerStarted"]) == (30010, 123, 5.0)
         assert result["background"] == [[i, i + 10] for i in range(2, 8)] and len(result["busy"]) == 8
         assert "private" not in json.dumps(result)
+        if foreground in (8, 16):
+            assert result["nativeQueueSample"]["queued"] == result["queued"] == foreground - 2
+        if foreground == 6:
+            assert result["suspended"]["budget"] == 0 and result["suspended"]["observedNs"] < ended
+            assert result["suspended"]["waiting"] == 0 and result["suspended"]["nativeQueued"] == 4
+            assert result["recovery"]["beforeIdle"] and (result["recovery"]["acceptedNs"] < ended) == early
+            assert [s["state"]["foreground"] for s in result["recoverySamples"]] == [6, 0]
+
+
+@pytest.mark.parametrize("foreground,fault", [(3, ""), (5, ""), (7, ""), (5, "queued"), (5, "foreign"),
+                                               (5, "late"), (5, "incomplete"), (5, "reuse")])
+def test_pressure_refill_requires_a_fresh_wave_and_early_recovery(runtime, tmp_path, monkeypatch, foreground, fault):
+    from threading import Event
+
+    from tests import materials_installed, slot_live
+    from vastarmorai_service_manager import analytics_sampler
+
+    width = 8 - foreground
+    runtime["endpoints"] = {"llama": "http://127.0.0.1:30000", "gateway": "http://127.0.0.1:30001"}
+    initial_pool = {7 - i for i in range(width)}
+    started, sampled = Event(), Event()
+    ms = 1_000_000
+    now = 25
+    native, events = [], []
+
+    def native_task(slot, task, begin, end):
+        native.append(dict(pid=20, port=30010, slot=slot, task=task, start=begin * 1000, end=end * 1000,
+                           startNs=begin * ms, endNs=end * ms))
+
+    def wave(number, at, until, demand, base):
+        rows = [dict(slot=7 - i, request=i + 1, purpose="understand", accepted=True,
+                     submitted=True, streaming=True) for i in range(width)]
+        for i, lane in enumerate(rows):
+            native_task(lane["slot"], base + lane["slot"], at + 2 + 3 * i, until - 1)
+        p = dict(wave=number, width=width, active=width, purpose="understand", requests=rows,
+                 parallelForeground=demand, parallelForegroundWaiting=0, parallelBudget=width if demand else 6)
+        events.extend(_pressure_trace(p, at * ms, duration=(until - at) * ms))
+        return p
+
+    initial = wave(1, 0, 60, 0, 100)
+    next_base = 100 if fault == "reuse" else 200
+    fresh = wave(2, 90, 250, foreground, next_base)
+    for slot in range(foreground):
+        native_task(slot, 300 + slot, 33, 288)
+
+    def observe(_):
+        nonlocal now
+        if sampled.is_set():
+            now = 6290 if fault == "late" else 320
+            lane = dict(slot=7, request=300 * ms, purpose="understand",
+                        submitted=True, accepted=True, acceptedNs=310 * ms)
+            p = dict(wave=3, active=1, requests=[lane], parallelBudget=6, parallelForeground=0,
+                     parallelForegroundWaiting=0)
+        elif started.is_set():
+            now = 200
+            p = fresh
+        else:
+            p = initial
+        return dict(visionStatus="processing", visionProgress=dict(p, unreleased=0))
+
+    def burst(*args, **kw):
+        assert kw["sustain"] and args[-1] == foreground
+        started.set()
+        assert sampled.wait(2)
+        traces = _foreground(0, foreground)
+        for t in traces:
+            # The first-token window includes another background wave, whose
+            # tasks must never be counted as foreground admissions.
+            t.update(mainPinned=True, mainNativeQueue=False, firstTokenNs=130 * ms, endNs=290 * ms)
+        if fault == "queued":
+            traces[-1].update(mainPinned=False, mainNativeQueue=True)
+        return traces
+
+    def response(request):
+        nonlocal now
+        if request.url.path == "/models":
+            return httpx.Response(200, json={})
+        assert request.url.path == "/slots"
+        active = started.is_set()
+        if active:
+            now = 201
+            sampled.set()
+        rows = []
+        for slot in range(8):
+            base = 100 if not active else next_base if slot in initial_pool else 300
+            if active and slot == 0 and fault == "foreign":
+                base += 19
+            rows.append(dict(id=slot, id_task=base + slot,
+                             is_processing=slot in initial_pool or active and (fault != "incomplete" or slot > 0)))
+        return httpx.Response(200, json=rows)
+
+    monkeypatch.setattr(materials_installed, "sync_settings", lambda _: {"settings": {"idleSeconds": 5}})
+    monkeypatch.setattr(slot_live, "_clock_offset", lambda: 0)
+    monkeypatch.setattr(slot_live, "native_intervals", lambda *_: native)
+    events.append(latency._VisionEvent(301 * ms, "dispatch", "understand", 3, 300 * ms, 7))
+    monkeypatch.setattr(latency, "_vision_events", lambda *_: events)
+    monkeypatch.setattr(latency, "_vision_handoffs", lambda *_: _handoffs(events))
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=latency.time.monotonic,
+                                                        sleep=latency.time.sleep, monotonic_ns=lambda: now * ms))
+    monkeypatch.setattr(latency, "status", observe)
+    monkeypatch.setattr(latency, "_burst", burst)
+    monkeypatch.setattr(latency.processes, "listener_ownership", lambda *_a, **_kw: "owned")
+    monkeypatch.setattr(analytics_sampler, "loaded_workers", lambda *_: {"sample": (30010, 123, 5.0)})
+    monkeypatch.setattr(latency, "httpx", SimpleNamespace(
+        Client=lambda **kw: httpx.Client(transport=httpx.MockTransport(response), **kw)))
+    args = None, runtime["endpoints"]["gateway"], runtime, tmp_path
+    if fault:
+        errors = dict(queued="原生排队", foreign="原生任务身份", late="完整空闲周期", incomplete="八个原生忙槽", reuse="复用")
+        with pytest.raises((AssertionError, ValueError), match=errors[fault]):
+            latency.mixed_chat(*args, model="sample", foreground=foreground, timeout=2)
+    else:
+        result = latency.mixed_chat(*args, model="sample", foreground=foreground, timeout=2)
+        slot_live._check_refill(result, foreground)
+        assert result["queued"] == 0 and len(result["busy"]) == 8
+        assert result["refillPressure"] == dict(budget=width, foreground=foreground, waiting=0)
+        assert result["refill"]["completed"] == result["completed"] == result["backgroundLimit"] == width
+        assert result["refill"]["wave"] == 2 and result["wave"] == 1
+        assert result["recovery"]["beforeIdle"] and result["recovery"]["wave"] == 3

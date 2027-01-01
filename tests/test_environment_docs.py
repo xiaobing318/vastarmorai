@@ -93,6 +93,21 @@ def guide_example(heading, language="bash", guide=GUIDE):
     return snippet
 
 
+def test_gateway_guide_matches_template_admission_and_body_capacity():
+    guide = (ROOT / "README.md").read_text(encoding="utf-8").split("### 网关与模型容量\n", 1)[1].split("\n### ", 1)[0]
+    template = json.loads((ROOT / "vastarmorai.json").read_bytes())["gateway"]
+    fields = json.loads((ROOT / "vastarmorai.schema.json").read_bytes())["properties"]["gateway"]["properties"]
+    for key, title, unit in (("maxModelRequestMiB", "单次模型请求", "MiB"),
+                             ("maxConcurrentModelRequests", "并发模型请求", "路")):
+        rule = fields[key]
+        assert template[key] == rule["default"]
+        assert f"| {title} | {template[key]} {unit}，可选 {rule['minimum']}～{rule['maximum']} {unit} |" in guide
+    count = template["maxConcurrentModelRequests"]
+    assert f"第 {count + 1} 个普通模型请求返回 HTTP 429" in guide
+    gib = count * template["maxModelRequestMiB"] / 1024
+    assert f"正文总量上限为 {gib:g} GiB" in guide
+
+
 def test_materials_guide_matches_template_and_omitted_settings():
     from vastarmorai_service_manager.config import validate_configuration_data
     from vastarmorai_service_manager.materials_sync.limits import crawl_options

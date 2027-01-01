@@ -12,13 +12,16 @@ from vastarmorai_service_manager.supervisor import Supervisor
 def test_resource_report_attaches_only_current_scheduling_without_changing_history():
     main = {"parallelBudget": 0, "parallelForeground": 6, "parallelForegroundWaiting": 1, "parallelActive": 2,
             "parallelTarget": 0, "parallelLimit": 6, "parallelReasonCode": "foreground_pressure",
-            "parallelReason": "前台需求增加"}
+            "parallelReason": "前台需求增加", "candidates": 9, "compatible": 4, "preparedWidth": 6,
+            "width": 4, "waiting": 5, "parallelSubmitted": 1}
     embedding = {"parallelBudget": 6, "parallelForeground": 0, "parallelForegroundWaiting": 0,
                  "parallelBatch": 5, "parallelActive": 0}
+    joint = {"mode": "rotation", "vision": 2, "embedding": 0, "reason": "resource"}
     sync = SimpleNamespace(
         vision=SimpleNamespace(scheduling=lambda: ("same", {**main, "requests": ["private"]})),
         embedding=SimpleNamespace(snapshot=lambda: {
-            "embeddingModel": "same", "embeddingProgress": {**embedding, "query": "private"},
+            "embeddingModel": "same", "embeddingProgress": {**embedding, "query": "private", "width": 99},
+            "jointProgress": {**joint, "revision": "private"},
             "_indexedRevision": "private",
         }),
     )
@@ -29,12 +32,12 @@ def test_resource_report_attaches_only_current_scheduling_without_changing_histo
     # Cursor polls may contain no new model samples while the scheduler is still changing.
     assert Supervisor.resource_snapshot(supervisor, "current") == {
         "samples": [], "cursor": "current", "stale": False,
-        "scheduling": {"main:same": main, "embedding:same": embedding},
+        "scheduling": {"main:same": main, "embedding:same": embedding}, "jointProgress": joint,
     }
     sync.vision = None
     assert Supervisor.resource_snapshot(supervisor)["scheduling"] == {"embedding:same": embedding}
     sync.embedding.snapshot = lambda: {"embeddingModel": ""}
-    assert "scheduling" not in Supervisor.resource_snapshot(supervisor)
+    assert not {"scheduling", "jointProgress"}.intersection(Supervisor.resource_snapshot(supervisor))
     supervisor.resources.snapshot = lambda _: {"stale": True}
     sync.vision = object()
     assert Supervisor.resource_snapshot(supervisor) == {"stale": True}
@@ -586,7 +589,8 @@ async def test_private_socket_dates_first_body_and_denial_is_scoped_to_worker(ro
 
     def slots(settings, *, timeout):
         assert 0 < timeout <= 1 and settings.model == row["name"]
-        callback = embedding_client._REQUEST_OBSERVER.get()
+        assert embedding_client._REQUEST_OBSERVER.get() is None
+        callback = embedding_client._MONITOR.get()
         callback("body")
         router.epoch += .1
         return [{"id": i, "is_processing": False} for i in range(2)]

@@ -8,16 +8,14 @@ import time
 
 
 EMBEDDING_RELEASE_NS = 500_000_000
+_INTERVAL_NS = 250_000_000
 
 
 def background_limit(slots: int, foreground: int) -> int:
-    """Reserve two, five or all eight slots, rounding reservations up for other pool sizes."""
+    """Reserve at least a quarter of a multi-slot pool for foreground demand."""
     if slots <= 1:
         return int(slots == 1 and not foreground)
-    for reserve in ((slots + 3) // 4, (5 * slots + 7) // 8):
-        if foreground <= reserve:
-            return slots - reserve
-    return 0
+    return max(0, slots - max((slots + 3) // 4, foreground))
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +32,10 @@ class Pressure:
         self.slots = slots
         self.foreground = 0
         self.waiting = 0
+        self.activity = 0
         self.limit = background_limit(slots, 0)
+        self.suspended = False
+        self._clear = self._clear_tick = 0
         self.history: deque[tuple[int, int]] = deque(maxlen=128)
         self._cursors: list[_Cursor] = []
         self._stable = 0
@@ -53,7 +54,7 @@ class Pressure:
             if count or previous and previous.sequence:
                 raise ValueError("Missing model activity")
             return _Cursor(0, 0), []
-        if rows[-1][2] != count or any(
+        if (rows[0][0] == 1 and rows[0][2] != 1) or rows[-1][2] != count or any(
             seq != last + 1 or stamp < at or abs(active - before) != 1
             for (last, at, before), (seq, stamp, active) in zip(rows, rows[1:])
         ):
@@ -69,6 +70,8 @@ class Pressure:
             return _Cursor(0, 0), []
         if rows[0][0] > previous.sequence + 1 or rows[-1][0] < previous.sequence:
             raise ValueError("Model activity gap")
+        if rows[0][0] <= previous.sequence and rows[previous.sequence - rows[0][0]][2] != previous.count:
+            raise ValueError("Model activity changed")
         cursor, events = previous, []
         for seq, stamp, active in rows:
             if seq <= previous.sequence:
@@ -82,7 +85,13 @@ class Pressure:
             cursor = _Cursor(seq, active)
         return cursor, events
 
-    def observe(self, samples: list[dict]) -> None:
+    def suspend(self, stamp: int) -> None:
+        """Restart the clear interval without discarding the measured budget."""
+        self.suspended = True
+        self._clear = 0
+        self._clear_tick = max(self._clear_tick, stamp)
+
+    def observe(self, samples: list[dict], *, blocked: bool = False) -> None:
         until = min(sample["sampledNs"] for sample in samples)
         if until < self._watermark or self._cursors and len(samples) != len(self._cursors):
             raise ValueError("Model listeners changed")
@@ -95,13 +104,25 @@ class Pressure:
             queued = sample.get(self.role + "Waiting", 0)
             if type(queued) is not int or not 0 <= queued <= sample[self.role + "Demand"]:
                 raise ValueError("Invalid foreground wait count")
-            # Waiting is a gauge, not an admission event. Discard a later
-            # listener's excess waiters until their demand reaches the watermark.
+            # The gauge can lead the common watermark. Seal new admissions
+            # immediately, but report only waiters included in the replay.
+            blocked |= bool(queued)
             waiting += min(cursor.count, queued)
         self._cursors = cursors
         self.waiting = waiting
         self._watermark = until
-        for stamp, delta in sorted(events):
+        # Even a request that fits the reserved slots can distort CPU samples.
+        if events or blocked:
+            self.activity += 1
+        if blocked:
+            self.suspend(max(sample["sampledNs"] for sample in samples))
+        elif self.suspended and until - self._clear_tick >= _INTERVAL_NS:
+            self._clear_tick = until
+            self._clear += 1
+            self.suspended = self._clear < 3
+        # Equal timestamps can occur on coarse clocks. Keep each listener's
+        # sequence order so a short admission cannot sort after its release.
+        for stamp, delta in sorted(events, key=lambda event: event[0]):
             self.foreground += delta
             self._reduce(stamp)
         self.foreground = sum(cursor.count for cursor in cursors)
@@ -109,7 +130,7 @@ class Pressure:
         target = background_limit(self.slots, self.foreground)
         if target <= self.limit:
             self._stable = 0
-        elif until - self._tick >= 250_000_000:
+        elif until - self._tick >= _INTERVAL_NS:
             self._tick = until
             self._stable += 1
             if self._stable == 3:

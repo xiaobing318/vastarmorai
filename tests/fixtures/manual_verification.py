@@ -24,6 +24,14 @@ from vastarmorai_service_manager.supervisor import reserve_listener
 NAME = "vastarmorai-mcp-materials"
 
 
+class _Completion(AsyncMock):
+    """Enter the synthetic model only after the foreground handoff."""
+
+    async def __call__(self, *args, on_send, **kwargs):
+        on_send()
+        return await super().__call__(*args, **kwargs)
+
+
 def _public(item):
     return database.serving_pair({k: v for k, v in item.items() if k != "restriction"})
 
@@ -45,7 +53,7 @@ def manager(monkeypatch):
     monkeypatch.setattr(server.model, "connection", connection)
     monkeypatch.setattr(server.model, "resident", AsyncMock(return_value=(1, 2, 3.0)))
     monkeypatch.setattr(server.model, "slots", AsyncMock(return_value={1: True, 2: False}))
-    monkeypatch.setattr(server.model, "complete", AsyncMock(return_value='{"selected":[1]}'))
+    monkeypatch.setattr(server.model, "complete", _Completion(return_value='{"selected":[1]}'))
     monkeypatch.setattr(server.model, "released", AsyncMock())
     return manager
 

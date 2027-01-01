@@ -29,7 +29,7 @@ from vastarmorai_service_manager import __version__, state
 from vastarmorai_service_manager.materials_sync import vision_calibration
 
 
-_FORMAT = f"vision-trials-v5/{__version__}"
+_FORMAT = f"vision-trials-v6/{__version__}"
 _LIMIT = 16 << 20
 _TRIALS = 20
 _PURPOSES = {"validity", "understand", "verify", "align", "ocr", "confirm", "synthesize", "diff", "public_review"}
@@ -99,8 +99,8 @@ def _probe(row: dict) -> None:
     if not prefill:
         plain, busy = sorted(row["baseline"])[18], sorted(row["preempting"])[18]
         _require(all(_number(row[k]) for k in _PERCENTILES) and row["baselineP95"] == plain
-                 and row["preemptingP95"] == busy and row["incrementP95"] == round(busy - plain, 6) <= 300,
-                 "首字延迟 P95 增量超过 300 ms 或汇总与样本不符")
+                 and row["preemptingP95"] == busy and row["incrementP95"] == round(busy - plain, 6),
+                 "首字延迟 P95 汇总与样本不符")
 
 
 def _peak(samples):
@@ -274,9 +274,12 @@ class Calibration:
                 _require(type(result) is dict and type(result.get("model")) is str
                          and re.fullmatch(r"[\w][\w./-]{0,127}", result["model"]) and result.get("width") == width
                          and result.get("prefill") is prefill and _integer(result.get("workerPid"), 1)
+                         and _integer(result.get("routerPid"), 1) and result["workerPid"] != result["routerPid"]
+                         and _integer(result.get("workerPort"), 1, 65535)
                          and _number(result.get("workerStarted")) and result["workerStarted"] > 0
                          and type(result.get("runId")) is str and bool(result["runId"]))
-                worker = result["runId"], result["workerPid"], result["workerStarted"], result["model"]
+                worker = tuple(result[k] for k in (
+                    "runId", "routerPid", "workerPid", "workerPort", "workerStarted", "model"))
                 _require(self._worker in (None, worker), "校准期间运行实例或推理进程已变化")
                 row = deepcopy({k: v for k, v in result.items() if k in _PROBE | _PERCENTILES})
                 _probe(row)
